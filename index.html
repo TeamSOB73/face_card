@@ -55,7 +55,7 @@ button.ghost,.btn.ghost{background:rgba(255,255,255,.12);color:var(--ink);border
   <label>Affichage miroir <input type="checkbox" id="mirror"></label>
   <label>Voir la détection <input type="checkbox" id="debug"></label>
   <label>Sensibilité <input type="range" id="sens" min="0" max="100" value="50"></label>
-  <label>Marge autour de la carte <input type="range" id="margin" min="0" max="12" value="3"></label>
+  <label>Marge autour de la carte <input type="range" id="margin" min="0" max="15" value="6"></label>
   <label>Délai avant révélation (s) <input type="range" id="delay" min="3" max="40" value="15"></label>
   <label>Durée du fondu (s) <input type="range" id="fade" min="1" max="8" value="3"></label>
   <small id="vals"></small>
@@ -71,7 +71,7 @@ const view = $('view'), video = document.createElement('video');
 video.playsInline = true; video.muted = true; video.setAttribute('playsinline', '');
 
 // ---------- Settings ----------
-const S = {mirror:false, debug:false, sens:50, margin:3, delay:15, fade:3};
+const S = {mirror:false, debug:false, sens:50, margin:6, delay:15, fade:3};
 try { Object.assign(S, JSON.parse(localStorage.getItem('cm-settings') || '{}')); } catch (e) {}
 const save = () => { try { localStorage.setItem('cm-settings', JSON.stringify(S)); } catch (e) {} };
 const bind = () => {
@@ -194,17 +194,17 @@ const dist = (a, b) => Math.hypot(a[0]-b[0], a[1]-b[1]);
 // ---------- Détection ----------
 const DW = 200; const dc = document.createElement('canvas'); const dg = dc.getContext('2d', {willReadFrequently: true});
 let mask = null, lab = null, dbgQuad = null;
-function detect(src) {
+function detect(src, light = false) {
   const vw = src.videoWidth || src.naturalWidth || src.width, vh = src.videoHeight || src.naturalHeight || src.height; if (!vw) return [];
   const W = DW, H = Math.round(DW * vh / vw);
   if (dc.width !== W || dc.height !== H) { dc.width = W; dc.height = H; mask = new Uint8Array(W*H); lab = new Int32Array(W*H); }
   dg.drawImage(src, 0, 0, W, H);
   const d = dg.getImageData(0, 0, W, H).data;
   // Otsu sur la luminance
-  const hist = new Uint32Array(256), L = new Uint8Array(W*H), Sat = new Uint8Array(W*H), Skin = new Uint8Array(W*H);
+  const hist = new Uint32Array(256), L = new Uint8Array(W*H), Sat = new Uint8Array(W*H), Skin = new Uint8Array(W*H); fS = Skin;
   for (let i = 0, j = 0; i < W*H; i++, j += 4) {
     const r = d[j], g = d[j+1], b = d[j+2], mx = Math.max(r,g,b), mn = Math.min(r,g,b);
-    Skin[i] = (r > g + 14 && r > b + 10 && r > 50) ? 1 : 0;
+    { const cr = 128 + 0.5*r - 0.4187*g - 0.0813*b, cb = 128 - 0.1687*r - 0.3313*g + 0.5*b; Skin[i] = (cr > 138 && cr < 175 && cb > 80 && cb < 130 && r > 60 && r > g + 12) ? 1 : 0; }
     const l = (r*77 + g*150 + b*29) >> 8; L[i] = l; Sat[i] = mx - mn; hist[l]++;
   }
   let sum = 0; for (let t = 0; t < 256; t++) sum += t * hist[t];
@@ -213,6 +213,9 @@ function detect(src) {
     const mB = sB/wB, mF = (sum - sB)/wF, v = wB*wF*(mB-mF)*(mB-mF); if (v > best) { best = v; thr = t; } }
   const k = (S.sens - 50) / 50; // -1..1
   const N = W*H;
+  if (light) { // suivi en cours : seulement les contours (bien moins de calcul)
+    prepEdges(L, d, W, H, k); return [];
+  }
   // Méthode 1 : carte plus claire que le fond
   const lt = Math.max(70, thr - 25 * k), st = 70 + 40 * k;
   for (let i = 0; i < N; i++) mask[i] = (L[i] > lt && Sat[i] < st && !Skin[i]) ? 1 : 0;
@@ -231,17 +234,7 @@ function detect(src) {
       cands.push(...components(mask, W, H, d));
     } }
   // Méthode 2 : zones sans contour (marche aussi devant un mur blanc)
-  if (!fB || fB.length !== N) { fB = new Float32Array(N); fC = new Float32Array(N); }
-  const B = fB, C = fC; fW = W; fH = H; fD = d; fL = L;
-  for (let y = 1; y < H-1; y++) for (let x = 1; x < W-1; x++) {
-    const i = y*W + x; B[i] = (L[i]*4 + L[i-1] + L[i+1] + L[i-W] + L[i+W]) / 8;
-    const j = i*4; C[i] = d[j+2] - d[j];
-  }
-  if (!grad || grad.length !== N) { grad = new Float32Array(N); edge = new Uint8Array(N); }
-  for (let y = 1; y < H-1; y++) for (let x = 1; x < W-1; x++) {
-    const i = y*W + x;
-    grad[i] = Math.abs(B[i+1] - B[i-1]) + Math.abs(B[i+W] - B[i-W]) + 0.7 * (Math.abs(C[i+1] - C[i-1]) + Math.abs(C[i+W] - C[i-W]));
-  }
+  prepEdges(L, d, W, H, k);
   const te = 13 - 6 * k;
   edge.fill(1);
   for (let y = 1; y < H-1; y++) for (let x = 1; x < W-1; x++) { const i = y*W + x; edge[i] = grad[i] > te ? 1 : 0; }
@@ -260,6 +253,11 @@ function detect(src) {
   }
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (x < 2 || y < 2 || x >= W-2 || y >= H-2) mask[y*W + x] = 0;
   cands.push(...components(mask, W, H, d));
+  // Méthode 3 : ce qui a changé par rapport au décor (téléphone immobile), sans la peau, coupé par les contours
+  if (bg && bg.length === N && bgAge > 15) {
+    for (let i = 0; i < N; i++) mask[i] = (Math.abs(L[i] - bg[i]) > 18 && !Skin[i] && !edge[i]) ? 1 : 0;
+    cands.push(...components(mask, W, H, d));
+  }
   if (!cands.length) return [];
   // Choix : la plus proche de la carte suivie, sinon la plus grande
   const prevC = meas ? [meas.reduce((s, p) => s + p[0], 0) / 4 * W, meas.reduce((s, p) => s + p[1], 0) / 4 * H] : null;
@@ -280,11 +278,35 @@ function detect(src) {
   }
   return res;
 }
-let fB = null, fC = null, fW = 0, fH = 0, fD = null, fL = null, bg = null;
+function prepEdges(L, d, W, H, k) {
+  const N = W*H;
+  if (!fB || fB.length !== N) { fB = new Float32Array(N); fC = new Float32Array(N); }
+  const B = fB, C = fC; fW = W; fH = H; fD = d; fL = L;
+  for (let y = 1; y < H-1; y++) for (let x = 1; x < W-1; x++) {
+    const i = y*W + x; B[i] = (L[i]*4 + L[i-1] + L[i+1] + L[i-W] + L[i+W]) / 8;
+    const j = i*4; C[i] = d[j+2] - d[j];
+  }
+  if (!grad || grad.length !== N) { grad = new Float32Array(N); edge = new Uint8Array(N); }
+  for (let y = 1; y < H-1; y++) for (let x = 1; x < W-1; x++) {
+    const i = y*W + x;
+    grad[i] = Math.abs(B[i+1] - B[i-1]) + Math.abs(B[i+W] - B[i-W]) + 0.7 * (Math.abs(C[i+1] - C[i-1]) + Math.abs(C[i+W] - C[i-W]));
+  }
+}
+// Main qui tient la carte : part de peau juste autour du quadrilatère (la carte est tenue, le décor non)
+function handNear(qn) {
+  if (!fS) return 0; const W = fW, H = fH, P = qn.map(([x, y]) => [x * W, y * H]);
+  const c = [P.reduce((s, p) => s + p[0], 0) / 4, P.reduce((s, p) => s + p[1], 0) / 4]; let n = 0, h = 0;
+  for (let i = 0; i < 4; i++) { const A = P[i], B = P[(i+1)%4];
+    for (let k = 0; k < 20; k++) { const f = (k + 0.5) / 20, x0 = A[0] + (B[0]-A[0]) * f, y0 = A[1] + (B[1]-A[1]) * f, dx = x0 - c[0], dy = y0 - c[1], l = Math.hypot(dx, dy) || 1;
+      for (const o of [3, 6, 9]) { const x = Math.round(x0 + dx / l * o), y = Math.round(y0 + dy / l * o); if (x < 0 || y < 0 || x >= W || y >= H) continue; n++; if (fS[y*W + x]) h++; } } }
+  return n ? h / n : 0;
+}
+let fS = null, fB = null, fC = null, fW = 0, fH = 0, fD = null, fL = null, bg = null, bgAge = 0;
 // Modèle du décor (luminance moyenne lente) : une carte qu'on montre diffère du décor, un bout de mur non
 function updateBg() {
   const W = fW, H = fH, N = W * H;
-  if (!bg || bg.length !== N) { bg = Float32Array.from(fL); return; }
+  if (!bg || bg.length !== N) { bg = Float32Array.from(fL); bgAge = 0; return; }
+  bgAge++;
   let Hm = null;
   if (meas) { const c = [meas.reduce((s, p) => s + p[0], 0) / 4, meas.reduce((s, p) => s + p[1], 0) / 4];
     Hm = meas.map(([x, y]) => [(c[0] + (x - c[0]) * 1.15) * W, (c[1] + (y - c[1]) * 1.15) * H]); }
@@ -295,7 +317,7 @@ function updateBg() {
 }
 function inQuad(Q, x, y) { let s0 = 0; for (let i = 0; i < 4; i++) { const c = cross(Q[i], Q[(i+1)%4], [x, y]); if (!s0) s0 = Math.sign(c); else if (c && Math.sign(c) !== s0) return false; } return true; }
 function fgFrac(qn) {
-  if (!bg) return 1; const W = fW, H = fH, Hm = sqToQuad(qn.map(([x, y]) => [x * W, y * H])); let n = 0, f = 0;
+  if (!bg || bgAge < 5) return 0.5; const W = fW, H = fH, Hm = sqToQuad(qn.map(([x, y]) => [x * W, y * H])); let n = 0, f = 0;
   for (let a = 0; a < 12; a++) for (let b = 0; b < 12; b++) { const u = (a + 0.5) / 12, v = (b + 0.5) / 12, z = Hm[6]*u + Hm[7]*v + 1;
     const x = Math.round((Hm[0]*u + Hm[1]*v + Hm[2]) / z), y = Math.round((Hm[3]*u + Hm[4]*v + Hm[5]) / z);
     if (x < 0 || y < 0 || x >= W || y >= H) continue; n++; if (Math.abs(fL[y*W + x] - bg[y*W + x]) > 16) f++; }
@@ -378,7 +400,7 @@ function components(mask, W, H, d) {
     const pts = []; let span = 0;
     for (let y = y0; y <= y1; y++) if (rmax[y] >= 0) { span += rmax[y] - rmin[y] + 1; pts.push([rmin[y], y], [rmax[y] + 1, y], [rmin[y], y + 1], [rmax[y] + 1, y + 1]); }
     reset();
-    if (span < W*H*0.012 || span > W*H*0.7) continue;
+    if (span < W*H*0.008 || span > W*H*0.7) continue;
     const h = hull(pts); if (h.length < 4) continue;
     const ha = polyArea(h); if (span / ha < 0.8) continue;
     const q = toQuad(h); if (!q) continue;
@@ -431,11 +453,11 @@ function edgeAt(x, y, nx, ny) {
   return Math.max(Math.abs(b), 0.6 * Math.abs(b2)) + 0.7 * Math.abs(c);
 }
 // Suivi par les bords : chaque côté est recherché autour de sa position prédite, puis ajusté par une droite
-function trackEdges(predN) {
+function trackEdges(predN, rMax = 18) {
   const W = fW, H = fH, P = predN.map(([x, y]) => [x * W, y * H]);
   const cx = P.reduce((s, p) => s + p[0], 0) / 4, cy = P.reduce((s, p) => s + p[1], 0) / 4;
   const lens = [0,1,2,3].map(i => dist(P[i], P[(i+1)%4])), short = Math.min(...lens);
-  const R = Math.min(18, Math.max(5, 0.16 * short)), thr = 12 - 5 * (S.sens - 50) / 50;
+  const R = Math.min(rMax, Math.max(Math.min(5, rMax), 0.16 * short)), thr = 12 - 5 * (S.sens - 50) / 50;
   const lines = [];
   for (let i = 0; i < 4; i++) {
     const A = P[i], Bp = P[(i+1)%4], len = lens[i], dx = (Bp[0]-A[0]) / len, dy = (Bp[1]-A[1]) / len;
@@ -550,15 +572,17 @@ function track(dets, now) {
   const dt = lastT ? Math.min(100, now - lastT) : 33; lastT = now;
   let m = null;
   markStatics(dets, now);
-  for (const c of dets) c.fg = fgFrac(c.q);
+  for (const c of dets) { c.fg = fgFrac(c.q); c.hand = handNear(c.q); }
   updateBg();
-  if (meas && !confirmed) { const self = dets.find(c => iou(alignTo(meas, c.q), meas) > 0.5); if (self && self.isStatic) { meas = null; vel = null; quad = null; seenFrames = 0; } }
+  if (meas && !confirmed) { const self = dets.find(c => iou(alignTo(meas, c.q), meas) > 0.5); if (self && self.isStatic) { meas = null; vel = null; quad = null; euro = null; seenFrames = 0; } }
   dets = dets.filter(c => !c.isStatic || (meas && confirmed && iou(alignTo(meas, c.q), meas) > 0.5));
-  const full = dets.find(c => !c.partial);
+  const full = dets.filter(c => !c.partial).sort((a, b) => (b.fg + b.hand) - (a.fg + a.hand))[0];
   if (meas) {
     const pred = vel ? meas.map(p => [p[0] + vel[0] * dt * 0.9, p[1] + vel[1] * dt * 0.9]) : meas;
     // 1) carte entière détectée sur cette image : mesure directe, sans retard
-    if (full) {
+    const tr0 = confirmed ? trackEdges(pred) : null;
+    if (tr0 && (!full || iou(alignTo(pred, full.q), tr0.q) > 0.8)) m = tr0.q; // même source d'une image à l'autre = pas de sauts
+    else if (full) {
       const qd = alignTo(pred, full.q);
       if (iou(qd, pred) > 0.15 || now - lastSeen > 250 || !confirmed) { m = qd; alt = 0; confirmed = true; refArea = polyArea(qd); }
       else if (full.fg > 0.3 && ++alt >= 3) { m = qd; vel = null; alt = 0; refArea = polyArea(qd); }
@@ -574,17 +598,19 @@ function track(dets, now) {
   else {
     // carte qui entre dans le champ : vue 2 images de suite et en mouvement (le décor, lui, est immobile)
     const np = [];
-    for (const c of dets) {
+    for (const c of dets.slice().sort((a, b) => (b.fg + b.hand) - (a.fg + a.hand))) {
       if (!c.partial) continue;
       const pv = (pending || []).find(p => iou(c.q, p.last) > 0.3);
       const e = pv ? {first: pv.first, a0: pv.a0, last: c.q, n: pv.n + 1} : {first: c.q, a0: c.anchor, last: c.q, n: 1};
       const mv = Math.abs((c.anchor[0] - e.a0[0]) * c.nrm[0] + (c.anchor[1] - e.a0[1]) * c.nrm[1]); // le bord réel avance (les coins prolongés, eux, tremblent)
-      if (!m && e.n >= 2 && mv > 2.5 && c.fg > 0.45) { m = c.q; confirmed = false; refArea = polyArea(c.q); }
+      if (!m && ((e.n >= 2 && mv > 1.5 && c.fg > 0.45) || c.fg > 0.75 || (c.hand > 0.1 && c.fg > 0.5))) { m = c.q; confirmed = false; refArea = polyArea(c.q); }
       np.push(e);
     }
     pending = m ? null : np;
   }
   dbgPath = m ? (m === (full && full.q) ? 'full' : 'other') : 'none';
+  // Affinage sous-pixel : chaque côté est réajusté par une droite sur le contour réel (réduit le tremblement)
+  if (m) { for (let it = 0; it < 2; it++) { const f = trackEdges(m, 3); if (f && iou(f.q, m) > 0.8) m = f.q; } }
   if (m) {
     if (meas && dt > 0) { // vitesse = translation moyenne (une vitesse par coin déformerait la carte)
       const nv = [0, 1].map(c => m.reduce((s2, p, k) => s2 + p[c] - meas[k][c], 0) / 4 / dt).map(v => Math.max(-0.002, Math.min(0.002, v)));
@@ -596,31 +622,41 @@ function track(dets, now) {
     const lost = now - lastSeen;
     if (lost < 200 && vel) meas = meas.map(p => [p[0] + vel[0] * dt * 0.8, p[1] + vel[1] * dt * 0.8]);
     else vel = null;
-    if (lost > 700) { meas = null; vel = null; quad = null; seenFrames = 0; return; }
+    if (lost > 700) { meas = null; vel = null; quad = null; euro = null; seenFrames = 0; return; }
   }
   if (!meas) return;
-  // affichage : marge + lissage seulement quand la carte est presque immobile (pas de retard en mouvement)
-  const cx = meas.reduce((s, p) => s + p[0], 0) / 4, cy = meas.reduce((s, p) => s + p[1], 0) / 4, k = 1 + S.margin / 100;
+  // affichage : marge + filtre « One Euro » par coin (lisse fort à l'arrêt, ne retarde pas en mouvement)
+  const sp = euro ? euro.reduce((s2, p) => s2 + Math.hypot(p[0].dx, p[1].dx), 0) / 4 : 0; // vitesse (écran/s)
+  const cx = meas.reduce((s, p) => s + p[0], 0) / 4, cy = meas.reduce((s, p) => s + p[1], 0) / 4, k = 1 + S.margin / 100 + Math.min(0.08, 0.06 * sp);
   const target = meas.map(([x, y]) => [cx + (x - cx) * k, cy + (y - cy) * k]);
-  if (!quad) { quad = target; return; }
-  const mv = target.reduce((s, p, i) => s + dist(p, quad[i]), 0) / 4;
-  if (mv > 0.12) { quad = target; return; }
-  const a = Math.min(1, 0.5 + mv * 120);
-  quad = quad.map((p, i) => [p[0] + (target[i][0] - p[0]) * a, p[1] + (target[i][1] - p[1]) * a]);
+  if (!quad || !euro) { quad = target; euro = target.map(p => p.map(v => ({x: v, dx: 0}))); return; }
+  const te = Math.max(1, dt) / 1000, al = fc => { const r = 2 * Math.PI * fc * te; return r / (r + 1); };
+  quad = target.map((p, i) => p.map((v, c) => {
+    const e = euro[i][c], dx = (v - e.x) / te;
+    e.dx += (dx - e.dx) * al(EURO.dcut);
+    const fc = EURO.minCut + EURO.beta * Math.abs(e.dx);
+    e.x += (v - e.x) * al(fc);
+    return e.x;
+  }));
 }
+const EURO = {minCut: 1.2, beta: 25, dcut: 1.0};
+let euro = null;
 function resetTrick() { tStart = 0; revealed = false; seenFrames = 0; }
-function resetTrack() { statics = []; bg = null; refArea = 0; quad = null; meas = null; vel = null; lastT = 0; lastSeen = -1e9; pending = null; resetTrick(); }
+function resetTrack() { lastGood = false; euro = null; statics = []; bg = null; refArea = 0; quad = null; meas = null; vel = null; lastT = 0; lastSeen = -1e9; pending = null; resetTrick(); }
 let lastTap = 0;
 view.addEventListener('pointerdown', () => { const n = performance.now(); if (n - lastTap < 350) resetTrick(); lastTap = n; });
 
 // ---------- Boucle ----------
 function resize() { const dpr = Math.min(2, devicePixelRatio || 1); view.width = Math.round(innerWidth * dpr); view.height = Math.round(innerHeight * dpr); }
 addEventListener('resize', resize); resize();
-let detectBusy = false;
+let detectBusy = false, fc = 0, lastGood = false;
 function frame(now) {
   requestAnimationFrame(frame);
   if (video.readyState < 2) return;
-  const det = detect(video), raw = det[0] ? det[0].q : null; track(det, now);
+  fc++;
+  const light = meas && confirmed && lastGood && fc % 3 !== 0;
+  const det = detect(video, light), raw = det[0] ? det[0].q : null; track(det, now);
+  lastGood = !!meas && now - lastSeen < 1;
   $('dot').style.background = raw ? '#3c6' : (quad ? '#ca3' : '#555');
   // Cadrage "cover"
   const va = video.videoWidth / video.videoHeight, ca = view.width / view.height;
@@ -671,7 +707,7 @@ $('defcard').onclick = () => { try { localStorage.removeItem('cm-card'); } catch
 $('gear').onclick = () => { $('panel').hidden = false; };
 $('close').onclick = () => { $('panel').hidden = true; };
 $('reset').onclick = () => { resetTrick(); $('panel').hidden = true; };
-window.__cm = {state: () => ({quad, tStart, seenFrames}), test: (img, t) => { const det = detect(img); track(det, t); return {raw: det[0] ? det[0].q : null, quad, meas, dets: det, st: det.map(c => +(c.fg || 0).toFixed(2)).concat([dbgPath])}; }, reset: resetTrack};
+window.__cm = {EURO, S, state: () => ({quad, tStart, seenFrames}), test: (img, t) => { fc++; const light = meas && confirmed && lastGood && fc % 3 !== 0; const det = detect(img, light); track(det, t); lastGood = !!meas && t - lastSeen < 1; return {raw: det[0] ? det[0].q : null, quad, meas, dets: det, st: det.map(c => [+(c.fg || 0).toFixed(2), +(c.hand || 0).toFixed(2), c.isStatic ? 1 : 0]).concat([dbgPath])}; }, reset: resetTrack};
 }
 </script>
 </body>
