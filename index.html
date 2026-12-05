@@ -303,9 +303,9 @@ function handNear(qn) {
   return n ? h / n : 0;
 }
 // Une carte vue de face est surtout blanche : part de l'intérieur claire et peu colorée (une manche, un meuble, non)
-function whiteness(qn) { return cardLook(qn).ok ? 1 : 0; }
+function whiteness(qn, strict = true) { return cardLook(qn, strict).ok ? 1 : 0; }
 // Apparence d'une face de carte : fond clair et peu coloré, avec quelques motifs (enseignes, valeur). Un mur uni, une manche, non.
-function cardLook(qn) {
+function cardLook(qn, strict = true) {
   const W = fW, H = fH, Hm = sqToQuad(qn.map(([x, y]) => [x * W, y * H])); let n = 0, w = 0, ink = 0;
   const pts = [];
   for (let a = 0; a < 14; a++) for (let b = 0; b < 14; b++) { const u = 0.1 + 0.8 * a / 13, v = 0.1 + 0.8 * b / 13, z = Hm[6]*u + Hm[7]*v + 1;
@@ -315,7 +315,62 @@ function cardLook(qn) {
   const ls = pts.map(i => fL[i]).sort((p, q) => p - q), ref = ls[Math.floor(ls.length * 0.8)]; // blanc de la carte
   for (const i of pts) { n++; if (fL[i] >= 0.8 * ref && fSat[i] < 55) w++; else if (fL[i] < 0.72 * ref || fSat[i] > 70) ink++; }
   w /= n; ink /= n;
-  return {ok: ref >= 0.35 * fP95 && w > 0.3 && ink > 0.025 && ink < 0.65, w, ink, ref};
+  // carte entière (contour complet) : critères souples, une figure à contre-jour est sombre et très dessinée
+  if (!strict) return {ok: ref >= 0.2 * fP95 && w > 0.25 && ink > 0.025 && ink < 0.75, w, ink, ref};
+  // bout de carte au bord de l'image : il doit aussi se distinguer de ce qui l'entoure (sinon c'est un pan de mur)
+  const med = ls[ls.length >> 1], out = [], P = qn.map(([x, y]) => [x * W, y * H]), cx = P.reduce((s2, p) => s2 + p[0], 0) / 4, cy = P.reduce((s2, p) => s2 + p[1], 0) / 4;
+  for (let i = 0; i < 4; i++) { const A = P[i], B = P[(i+1)%4];
+    for (let k = 0; k < 12; k++) { const f = (k + 0.5) / 12, x0 = A[0] + (B[0]-A[0]) * f, y0 = A[1] + (B[1]-A[1]) * f, dx = x0 - cx, dy = y0 - cy, l = Math.hypot(dx, dy) || 1;
+      const x = Math.round(x0 + dx / l * 5), y = Math.round(y0 + dy / l * 5); if (x >= 2 && y >= 2 && x < W - 2 && y < H - 2) out.push(fL[y*W + x]); } }
+  out.sort((p, q) => p - q); const om = out.length ? out[out.length >> 1] : med, con = Math.abs(om - med) / Math.max(om, med, 1);
+  return {ok: ref >= 0.22 * fP95 && w > 0.3 && ink > 0.025 && ink < 0.65 && con > 0.1, w, ink, ref, con};
+}
+// Carte qui entre par le HAUT de l'image : on repère son bord inférieur (une ligne nouvelle par rapport au décor,
+// claire au-dessus, décor inchangé en dessous, main juste à côté) avant même que les enseignes soient visibles
+let dbgTop = null;
+function topEntry() {
+  dbgTop = null;
+  if (!bg || bgAge < 5 || !fB || !fS) return null;
+  const W = fW, H = fH, B = fB, L = fL, Sat = fSat, Sk = fS, yMax = Math.floor(0.3 * H), ev = new Float32Array(W).fill(-1);
+  let lv = 0; { const t = []; for (let y = 0; y < yMax; y += 3) for (let x = 0; x < W; x += 3) t.push(bg[y*W + x]); t.sort((a, b) => a - b); lv = Math.max(t[Math.floor(t.length * 0.7)], 0.85 * fP95); }
+  for (let x = 2; x < W - 2; x++) {
+    for (let y = 2; y < yMax; y++) {
+      const i = y*W + x; if (Sk[i]) continue;
+      const gy = Math.abs(B[i+W] - B[i-W]), gx = Math.abs(B[i+1] - B[i-1]);
+      if (gy < 9 || gy < 1.3 * gx) continue;
+      const bgy = Math.abs(bg[i+W] - bg[i-W]); if (bgy > 0.5 * gy) continue; // ce bord existait déjà dans le décor
+      let below = 0; for (let k = 2; k <= 5; k++) { const j = (y + k)*W + x; if (Math.abs(L[j] - bg[j]) < 14 && !Sk[j]) below++; }
+      if (below < 3) continue; // en dessous : le décor, inchangé
+      let ok = 0, nk = 0; for (let k = 1; k <= Math.min(3, y); k++) { const j = (y - k)*W + x; nk++; if (L[j] >= 0.45 * lv && Sat[j] <= 60 && !Sk[j]) ok++; }
+      if (nk && ok >= Math.max(1, nk - 1)) ev[x] = y + 0.5; // au-dessus : clair et peu coloré (face de carte), ni manche ni main
+      break;
+    }
+  }
+  // plus longue suite de colonnes au bord continu
+  let best = null;
+  for (let x = 2; x < W - 2; x++) {
+    if (ev[x] < 0) continue; let x1 = x, gap = 0, xs = [x];
+    for (let z = x + 1; z < W - 2; z++) { if (ev[z] >= 0 && Math.abs(ev[z] - ev[xs[xs.length-1]]) <= 1.5) { xs.push(z); x1 = z; gap = 0; } else if (++gap > 6) break; }
+    if (!best || xs.length > best.length) best = xs; x = x1;
+  }
+  if (!best) return null;
+  const x0 = best[0], x1 = best[best.length - 1], len = x1 - x0 + 1;
+  dbgTop = {x0, x1, n: best.length, ev: Array.from(ev.slice(66, 110))};
+  if (len < 0.08 * W || len > 0.5 * W || best.length < 0.6 * len) return null;
+  // droite des moindres carrés y = a + b x
+  let sx = 0, sy = 0, sxx = 0, sxy = 0; for (const x of best) { sx += x; sy += ev[x]; sxx += x*x; sxy += x*ev[x]; }
+  const n = best.length, b = (n*sxy - sx*sy) / (n*sxx - sx*sx || 1), a = (sy - b*sx) / n;
+  if (Math.abs(b) > 0.4) return null;
+  // tenue par une main : à une extrémité, juste à côté, un objet nouveau (main, doigts) qui monte jusqu'au bord haut
+  const handAt = (xe, sg) => { let h = 0, t = 0; for (let dx = 2; dx <= 8; dx++) { const x = xe + sg*dx; if (x < 0 || x >= W) continue; for (let y = 0; y <= a + b*xe && y < H; y++) { const j = y*W + x; t++; if (Sk[j] || Math.abs(L[j] - bg[j]) > 20) h++; } } return t ? h / t : 0; };
+  const hand = Math.max(handAt(x0, -1), handAt(x1, 1));
+  const yb = a + b * (x0 + x1) / 2;
+  dbgTop = {x0, x1, n, yb: +yb.toFixed(1), b: +b.toFixed(2), hand: +hand.toFixed(2), lv};
+  if (hand < 0.5 || yb < 1.5) return null;
+  const Lc = len / CARD_AR; if (yb > 0.5 * Lc) return null; // déjà bien entrée : les autres méthodes s'en chargent
+  const BL = [x0, a + b*x0], BR = [x1 + 1, a + b*(x1 + 1)], nl = Math.hypot(1, b), up = [b / nl, -1 / nl];
+  const q = [[BL[0] + up[0]*Lc, BL[1] + up[1]*Lc], [BR[0] + up[0]*Lc, BR[1] + up[1]*Lc], BR, BL];
+  return {q: orderQuad(q.map(([x, y]) => [x / W, y / H]), W / H), yb: yb / H, x0: x0 / W, x1: (x1 + 1) / W};
 }
 let fP95 = 255, fSat = null, fS = null, fB = null, fC = null, fW = 0, fH = 0, fD = null, fL = null, bg = null, bgAge = 0;
 // Modèle du décor (luminance moyenne lente) : une carte qu'on montre diffère du décor, un bout de mur non
@@ -456,7 +511,7 @@ function orderQuad(q, ar) {
 
 // ---------- Suivi + chrono ----------
 // meas = position mesurée (coins, coordonnées 0..1), quad = position affichée (avec marge)
-let dbgDets = [], notWhite = 0, dbgPath = '', refArea = 0, alt = 0, confirmed = false, quad = null, meas = null, vel = null, lastT = 0, lastSeen = 0, tStart = 0, revealed = false, seenFrames = 0, pending = null;
+let lastTop = null, dbgDets = [], notWhite = 0, dbgPath = '', refArea = 0, alt = 0, confirmed = false, quad = null, meas = null, vel = null, lastT = 0, lastSeen = 0, tStart = 0, revealed = false, seenFrames = 0, pending = null;
 // Échantillonnage bilinéaire de la luminance lissée et de la chroma
 function samp(A, x, y) {
   const W = fW, H = fH; if (x < 0 || y < 0 || x > W - 2 || y > H - 2) return NaN;
@@ -580,17 +635,23 @@ let statics = [];
 function markStatics(dets, now) {
   for (const c of dets) {
     const e = statics.find(z => iou(z.q0, c.q) > 0.6);
-    if (e) { e.tl = now; c.isStatic = now - e.t0 > 600; } else statics.push({q0: c.q, t0: now, tl: now});
+    const onCard = meas && iou(alignTo(meas, c.q), meas) > 0.5; // la carte suivie, même immobile, n'est pas du décor
+    if (e) { e.tl = now; if (onCard) e.card = true; c.isStatic = !e.card && now - e.t0 > 600 && c.fg < 0.5; } else statics.push({q0: c.q, t0: now, tl: now, card: !!onCard});
   }
   statics = statics.filter(z => now - z.tl < 2000).slice(-20);
 }
 function track(dets, now) {
   const dt = lastT ? Math.min(100, now - lastT) : 33; lastT = now;
   let m = null;
+  for (const c of dets) c.fg = fgFrac(c.q);
   markStatics(dets, now);
-  for (const c of dets) { c.fg = fgFrac(c.q); c.hand = handNear(c.q); c.white = whiteness(c.q); }
-  for (const c of dets) c.look = cardLook(c.q); dbgDets = dets.map(c => ({p: c.partial, fg: +c.fg.toFixed(2), hand: +c.hand.toFixed(2), w: +c.look.w.toFixed(2), ink: +c.look.ink.toFixed(2), ok: c.look.ok, ref: c.look.ref, wh: c.white, q: c.q.map(v => v.map(z => +z.toFixed(2)))}));
-  dets = dets.filter(c => c.white > 0.5 && (!c.partial || polyArea(c.q) < 0.3));
+  for (const c of dets) { c.hand = handNear(c.q); c.white = whiteness(c.q, c.partial); }
+  for (const c of dets) c.look = cardLook(c.q, c.partial); dbgDets = dets.map(c => ({p: c.partial, fg: +c.fg.toFixed(2), hand: +c.hand.toFixed(2), w: +c.look.w.toFixed(2), ink: +c.look.ink.toFixed(2), ok: c.look.ok, ref: c.look.ref, wh: c.white, q: c.q.map(v => v.map(z => +z.toFixed(2)))}));
+  // bout de carte sombre (à contre-jour) : accepté seulement s'il est clairement nouveau par rapport au décor (pas un meuble)
+  dets = dets.filter(c => c.white > 0.5 && (!c.partial || polyArea(c.q) < 0.3) && (!c.partial || c.look.ref >= 0.35 * fP95 || (bgAge >= 15 && c.fg > 0.8 && !c.isStatic)));
+  const tp = topEntry(), prevTop = lastTop; lastTop = tp;
+  // bord qui descend sur 3 images de suite (une carte qu'on fait entrer) : sinon ce n'est pas une carte
+  if (tp && prevTop && Math.abs(tp.x0 - prevTop.x0) < 0.04 && Math.abs(tp.x1 - prevTop.x1) < 0.04 && tp.yb >= prevTop.yb - 0.003) { tp.n = prevTop.n + 1; tp.y0 = prevTop.y0; } else if (tp) { tp.n = 1; tp.y0 = tp.yb; } dbgTop = dbgTop && Object.assign(dbgTop, {ok: !!tp}); let fromTop = false;
   updateBg();
   if (meas && !confirmed) { const self = dets.find(c => iou(alignTo(meas, c.q), meas) > 0.5); if (self && self.isStatic) { meas = null; vel = null; quad = null; euro = null; seenFrames = 0; } }
   dets = dets.filter(c => !c.isStatic || (meas && confirmed && iou(alignTo(meas, c.q), meas) > 0.5));
@@ -605,6 +666,8 @@ function track(dets, now) {
       if (iou(qd, pred) > 0.15 || now - lastSeen > 250 || !confirmed) { m = qd; alt = 0; confirmed = true; refArea = polyArea(qd); }
       else if (full.fg > 0.3 && ++alt >= 3) { m = qd; vel = null; alt = 0; refArea = polyArea(qd); }
     }
+    // 1 bis) carte encore en train d'entrer par le haut : son bord inférieur donne la position directement
+    if (!m && tp && !confirmed && iou(alignTo(pred, tp.q), pred) > 0.3) { m = alignTo(pred, tp.q); fromTop = true; }
     // 2) sinon (doigts, bord de l'image, flou) : suivi des bords autour de la position prédite
     if (!m) {
       const tr = trackEdges(pred), pd = dets.find(c => c.partial && c.fg > 0.3 && iou(alignTo(pred, c.q), pred) > 0.2);
@@ -613,6 +676,7 @@ function track(dets, now) {
       m = tr && pq ? (support(pq) > support(tr.q) ? pq : tr.q) : (tr ? tr.q : pq);
     }
   } else if (full && full.fg > 0.3) { m = full.q; pending = null; confirmed = true; refArea = polyArea(full.q); }
+  else if (tp && tp.n >= 3 && (tp.yb - tp.y0) * fH >= 1) { m = tp.q; fromTop = true; pending = null; confirmed = false; refArea = polyArea(tp.q); }
   else {
     // carte qui entre dans le champ : vue 2 images de suite et en mouvement (le décor, lui, est immobile)
     const np = [];
@@ -626,10 +690,10 @@ function track(dets, now) {
     }
     pending = m ? null : np;
   }
-  dbgPath = m ? (m === (full && full.q) ? 'full' : 'other') : 'none';
+  dbgPath = m ? (fromTop ? 'top' : m === (full && full.q) ? 'full' : 'other') : 'none';
   // Affinage sous-pixel : chaque côté est réajusté par une droite sur le contour réel (réduit le tremblement)
-  if (m) { for (let it = 0; it < 2; it++) { const f = trackEdges(m, 3); if (f && iou(f.q, m) > 0.8) m = f.q; } }
-  if (m && whiteness(m) < 0.45) { if (++notWhite >= 2) { m = null; meas = null; vel = null; quad = null; euro = null; seenFrames = 0; confirmed = false; } else m = null; } else notWhite = 0;
+  if (m && !fromTop) { for (let it = 0; it < 2; it++) { const f = trackEdges(m, 3); if (f && iou(f.q, m) > 0.8) m = f.q; } }
+  if (m && !fromTop && whiteness(m, !confirmed) < 0.45) { if (++notWhite >= 2) { m = null; meas = null; vel = null; quad = null; euro = null; seenFrames = 0; confirmed = false; } else m = null; } else notWhite = 0;
   if (m) {
     if (meas && dt > 0) { // vitesse = translation moyenne (une vitesse par coin déformerait la carte)
       const nv = [0, 1].map(c => m.reduce((s2, p, k) => s2 + p[c] - meas[k][c], 0) / 4 / dt).map(v => Math.max(-0.002, Math.min(0.002, v)));
@@ -639,9 +703,9 @@ function track(dets, now) {
     sampleTint(m);
   } else if (meas) {
     const lost = now - lastSeen;
-    if (lost < 200 && vel) meas = meas.map(p => [p[0] + vel[0] * dt * 0.8, p[1] + vel[1] * dt * 0.8]);
+    if (lost < 120 && vel) meas = meas.map(p => [p[0] + vel[0] * dt * 0.8, p[1] + vel[1] * dt * 0.8]);
     else vel = null;
-    if (lost > 700) { meas = null; vel = null; quad = null; euro = null; seenFrames = 0; return; }
+    if (lost > 300) { meas = null; vel = null; quad = null; euro = null; seenFrames = 0; return; }
   }
   if (!meas) return;
   // affichage : marge + filtre « One Euro » par coin (lisse fort à l'arrêt, ne retarde pas en mouvement)
@@ -726,7 +790,7 @@ $('defcard').onclick = () => { try { localStorage.removeItem('cm-card'); } catch
 $('gear').onclick = () => { $('panel').hidden = false; };
 $('close').onclick = () => { $('panel').hidden = true; };
 $('reset').onclick = () => { resetTrick(); $('panel').hidden = true; };
-window.__cm = {EURO, S, state: () => ({quad, tStart, seenFrames}), dbg: () => [dbgDets, dbgPath, !!meas, confirmed, notWhite, JSON.stringify(pending && pending.map(e => e.n))], test: (img, t) => { fc++; const light = meas && confirmed && lastGood && fc % 3 !== 0; const det = detect(img, light); track(det, t); lastGood = !!meas && t - lastSeen < 1; return {raw: det[0] ? det[0].q : null, quad, meas, dets: det, st: det.map(c => [+(c.fg || 0).toFixed(2), +(c.hand || 0).toFixed(2), c.isStatic ? 1 : 0]).concat([dbgPath])}; }, reset: resetTrack};
+window.__cm = {EURO, S, state: () => ({quad, tStart, seenFrames}), dbg: () => [dbgTop, dbgDets, dbgPath, !!meas, confirmed, notWhite, JSON.stringify(pending && pending.map(e => e.n))], test: (img, t) => { fc++; const light = meas && confirmed && lastGood && fc % 3 !== 0; const det = detect(img, light); track(det, t); lastGood = !!meas && t - lastSeen < 1; return {raw: det[0] ? det[0].q : null, quad, meas, dets: det, st: det.map(c => [+(c.fg || 0).toFixed(2), +(c.hand || 0).toFixed(2), c.isStatic ? 1 : 0]).concat([dbgPath])}; }, reset: resetTrack};
 }
 </script>
 </body>
