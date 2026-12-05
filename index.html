@@ -55,7 +55,7 @@ button.ghost,.btn.ghost{background:rgba(255,255,255,.12);color:var(--ink);border
   <label>Affichage miroir <input type="checkbox" id="mirror"></label>
   <label>Voir la détection <input type="checkbox" id="debug"></label>
   <label>Sensibilité <input type="range" id="sens" min="0" max="100" value="50"></label>
-  <label>Marge autour de la carte <input type="range" id="margin" min="0" max="15" value="6"></label>
+  <label>Marge autour de la carte <input type="range" id="margin" min="0" max="15" value="8"></label>
   <label>Délai avant révélation (s) <input type="range" id="delay" min="3" max="40" value="15"></label>
   <label>Durée du fondu (s) <input type="range" id="fade" min="1" max="8" value="3"></label>
   <small id="vals"></small>
@@ -71,8 +71,8 @@ const view = $('view'), video = document.createElement('video');
 video.playsInline = true; video.muted = true; video.setAttribute('playsinline', '');
 
 // ---------- Settings ----------
-const S = {mirror:false, debug:false, sens:50, margin:6, delay:15, fade:3};
-try { Object.assign(S, JSON.parse(localStorage.getItem('cm-settings') || '{}')); } catch (e) {}
+const S = {mirror:false, debug:false, sens:50, margin:8, delay:15, fade:3, v:2};
+try { const st = JSON.parse(localStorage.getItem('cm-settings') || '{}'); if (!st.v) delete st.margin; delete st.v; Object.assign(S, st); } catch (e) {} // v2 : marge par défaut 8 %
 const save = () => { try { localStorage.setItem('cm-settings', JSON.stringify(S)); } catch (e) {} };
 const bind = () => {
   for (const k of ['mirror','debug']) { $(k).checked = S[k]; $(k).onchange = e => { S[k] = e.target.checked; save(); }; }
@@ -193,7 +193,7 @@ const dist = (a, b) => Math.hypot(a[0]-b[0], a[1]-b[1]);
 
 // ---------- Détection ----------
 const DW = 200; const dc = document.createElement('canvas'); const dg = dc.getContext('2d', {willReadFrequently: true});
-let mask = null, lab = null, dbgQuad = null;
+let mask = null, lab = null, dbgQuad = null, bufL = null, bufSat = null, bufSkin = null, bufTmp = null, bufSk2 = null;
 function detect(src, light = false) {
   const vw = src.videoWidth || src.naturalWidth || src.width, vh = src.videoHeight || src.naturalHeight || src.height; if (!vw) return [];
   const W = DW, H = Math.round(DW * vh / vw);
@@ -201,10 +201,13 @@ function detect(src, light = false) {
   dg.drawImage(src, 0, 0, W, H);
   const d = dg.getImageData(0, 0, W, H).data;
   // Otsu sur la luminance
-  const hist = new Uint32Array(256), L = new Uint8Array(W*H), Sat = new Uint8Array(W*H), Skin = new Uint8Array(W*H); fS = Skin;
+  if (!bufL || bufL.length !== W*H) { bufL = new Uint8Array(W*H); bufSat = new Uint8Array(W*H); bufSkin = new Uint8Array(W*H); bufTmp = new Uint8Array(W*H); }
+  const hist = new Uint32Array(256), L = bufL, Sat = bufSat, Skin = bufSkin; fS = Skin;
+  if (!bufSk2 || bufSk2.length !== W*H) bufSk2 = new Uint8Array(W*H); const Sk2 = bufSk2;
   for (let i = 0, j = 0; i < W*H; i++, j += 4) {
     const r = d[j], g = d[j+1], b = d[j+2], mx = Math.max(r,g,b), mn = Math.min(r,g,b);
     { const cr = 128 + 0.5*r - 0.4187*g - 0.0813*b, cb = 128 - 0.1687*r - 0.3313*g + 0.5*b; Skin[i] = (cr > 138 && cr < 175 && cb > 80 && cb < 130 && r > 60 && r > g + 12) ? 1 : 0; }
+    Sk2[i] = (r > g + 18 && r > b + 18 && r > 60) ? 1 : 0;
     const l = (r*77 + g*150 + b*29) >> 8; L[i] = l; Sat[i] = mx - mn; hist[l]++;
   }
   { let c = 0; fP95 = 255; for (let t = 255; t >= 0; t--) { c += hist[t]; if (c > 0.05 * W * H) { fP95 = t; break; } } } fSat = Sat;
@@ -247,11 +250,9 @@ function detect(src, light = false) {
   for (let x = 0; x < W; x++) { mask[x] = 0; mask[N - W + x] = 0; } for (let y = 0; y < H; y++) { mask[y*W] = 0; mask[y*W + W - 1] = 0; }
   cands.push(...components(mask, W, H, d));
   // Méthode 2 bis : contours épaissis de 2 px (bords flous de mouvement, contour avec des trous)
-  for (let y = 2; y < H-2; y++) for (let x = 2; x < W-2; x++) {
-    const i = y*W + x; let e = 0;
-    for (let dy = -2; dy <= 2 && !e; dy++) for (let dx = -2; dx <= 2; dx++) if (edge[i + dy*W + dx]) { e = 1; break; }
-    mask[i] = e ? 0 : 1;
-  }
+  { const T = bufTmp; // dilatation 5x5 séparable (ligne puis colonne) : même résultat, 2,5 fois moins de calcul
+    for (let y = 0; y < H; y++) for (let x = 2; x < W-2; x++) { const i = y*W + x; T[i] = edge[i-2] | edge[i-1] | edge[i] | edge[i+1] | edge[i+2]; }
+    for (let y = 2; y < H-2; y++) for (let x = 2; x < W-2; x++) { const i = y*W + x; mask[i] = (T[i-2*W] | T[i-W] | T[i] | T[i+W] | T[i+2*W]) ? 0 : 1; } }
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (x < 2 || y < 2 || x >= W-2 || y >= H-2) mask[y*W + x] = 0;
   cands.push(...components(mask, W, H, d));
   // Méthode 3 : ce qui a changé par rapport au décor (téléphone immobile), sans la peau, coupé par les contours
@@ -454,18 +455,22 @@ function components(mask, W, H, d) {
   lab.fill(0); let nl = 0; const out = [];
   if (!cStack || cStack.length !== W*H) { cStack = new Int32Array(W*H); cMin = new Int16Array(H).fill(32767); cMax = new Int16Array(H).fill(-1); }
   const stack = cStack, rmin = cMin, rmax = cMax;
+  const SK = bufSk2;
   for (let s0 = 0; s0 < W*H; s0++) {
     if (!mask[s0] || lab[s0]) continue;
-    nl++; let sp = 0; stack[sp++] = s0; lab[s0] = nl; let area = 0, touch = 0, skin = 0, y0 = H, y1 = -1;
+    // remplissage par segments horizontaux (bien plus rapide que pixel par pixel)
+    nl++; let sp = 0; stack[sp++] = s0; let area = 0, touch = 0, skin = 0, y0 = H, y1 = -1;
     while (sp) {
-      const p = stack[--sp], x = p % W, y = (p / W) | 0; area++;
-      { const j = p*4, r = d[j], g = d[j+1], b = d[j+2]; if (r > g + 18 && r > b + 18 && r > 60) skin++; }
-      if (x < rmin[y]) rmin[y] = x; if (x > rmax[y]) rmax[y] = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
-      if (x <= 3 || y <= 3 || x >= W-4 || y >= H-4) touch++;
-      if (x > 0 && mask[p-1] && !lab[p-1]) { lab[p-1] = nl; stack[sp++] = p-1; }
-      if (x < W-1 && mask[p+1] && !lab[p+1]) { lab[p+1] = nl; stack[sp++] = p+1; }
-      if (y > 0 && mask[p-W] && !lab[p-W]) { lab[p-W] = nl; stack[sp++] = p-W; }
-      if (y < H-1 && mask[p+W] && !lab[p+W]) { lab[p+W] = nl; stack[sp++] = p+W; }
+      const p = stack[--sp]; if (lab[p]) continue;
+      const y = (p / W) | 0, row = y * W; let xl = p - row, xr = xl;
+      while (xl > 0 && mask[row + xl - 1] && !lab[row + xl - 1]) xl--;
+      while (xr < W - 1 && mask[row + xr + 1] && !lab[row + xr + 1]) xr++;
+      for (let x = xl; x <= xr; x++) { const i = row + x; lab[i] = nl; skin += SK[i]; }
+      const n = xr - xl + 1; area += n;
+      if (y <= 3 || y >= H - 4) touch += n; else { if (xl <= 3) touch += Math.min(n, 4 - xl); if (xr >= W - 4) touch += Math.min(n, xr - (W - 4) + 1); }
+      if (xl < rmin[y]) rmin[y] = xl; if (xr > rmax[y]) rmax[y] = xr; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      for (let ny = y - 1; ny <= y + 1; ny += 2) { if (ny < 0 || ny >= H) continue; const r2 = ny * W; let inRun = false;
+        for (let x = xl; x <= xr; x++) { const i = r2 + x; if (mask[i] && !lab[i]) { if (!inRun) { stack[sp++] = i; inRun = true; } } else inRun = false; } }
     }
     const reset = () => { for (let y = y0; y <= y1; y++) { rmin[y] = 32767; rmax[y] = -1; } };
     if (area < W*H*0.006 || skin > 0.35 * area) { reset(); continue; }
@@ -679,7 +684,7 @@ function track(dets, now) {
       m = tr && pq ? (support(pq) > support(tr.q) ? pq : tr.q) : (tr ? tr.q : pq);
     }
   } else if (full && full.fg > 0.3) { m = full.q; pending = null; confirmed = true; refArea = polyArea(full.q); }
-  else if (tp && tp.n >= 3 && (tp.yb - tp.y0) * fH >= 1) { m = tp.q; fromTop = true; pending = null; confirmed = false; refArea = polyArea(tp.q); }
+  else if (tp && (tp.n >= 3 || (tp.n >= 2 && dt > 55)) && (tp.yb - tp.y0) * fH >= 1) { m = tp.q; fromTop = true; pending = null; confirmed = false; refArea = polyArea(tp.q); }
   else {
     // carte qui entre dans le champ : vue 2 images de suite et en mouvement (le décor, lui, est immobile)
     const np = [];
@@ -725,7 +730,7 @@ function track(dets, now) {
     return e.x;
   }));
 }
-const EURO = {minCut: 1.2, beta: 25, dcut: 1.0};
+const EURO = {minCut: 2.5, beta: 25, dcut: 1.0};
 let euro = null;
 function resetTrick() { tStart = 0; revealed = false; seenFrames = 0; }
 function resetTrack() { lastGood = false; euro = null; statics = []; bg = null; refArea = 0; quad = null; meas = null; vel = null; lastT = 0; lastSeen = -1e9; pending = null; resetTrick(); }
@@ -736,13 +741,22 @@ view.addEventListener('pointerdown', () => { const n = performance.now(); if (n 
 function resize() { const dpr = Math.min(2, devicePixelRatio || 1); view.width = Math.round(innerWidth * dpr); view.height = Math.round(innerHeight * dpr); }
 addEventListener('resize', resize); resize();
 let detectBusy = false, fc = 0, lastGood = false;
+const hasRVFC = 'requestVideoFrameCallback' in HTMLVideoElement.prototype; let vidNew = true, lastVT = -1, lastRaw = null;
+function onVid() { vidNew = true; video.requestVideoFrameCallback(onVid); }
+if (hasRVFC) video.requestVideoFrameCallback(onVid);
 function frame(now) {
   requestAnimationFrame(frame);
   if (video.readyState < 2) return;
-  fc++;
-  const light = meas && confirmed && lastGood && fc % 3 !== 0;
-  const det = detect(video, light), raw = det[0] ? det[0].q : null; track(det, now);
-  lastGood = !!meas && now - lastSeen < 1;
+  // on n'analyse que les NOUVELLES images de la caméra (l'écran rafraîchit plus vite que la caméra :
+  // analyser deux fois la même image gaspille le calcul et fausse la vitesse estimée, d'où des à-coups)
+  const fresh = hasRVFC ? vidNew : video.currentTime !== lastVT; vidNew = false; lastVT = video.currentTime;
+  let raw = lastRaw;
+  if (fresh) {
+    fc++;
+    const light = meas && confirmed && lastGood && fc % 3 !== 0;
+    const det = detect(video, light); raw = lastRaw = det[0] ? det[0].q : null; track(det, now);
+    lastGood = !!meas && now - lastSeen < 1;
+  }
   $('dot').style.background = raw ? '#3c6' : (quad ? '#ca3' : '#555');
   // Cadrage "cover"
   const va = video.videoWidth / video.videoHeight, ca = view.width / view.height;
