@@ -55,7 +55,7 @@ button.ghost,.btn.ghost{background:rgba(255,255,255,.12);color:var(--ink);border
   <label>Affichage miroir <input type="checkbox" id="mirror"></label>
   <label>Voir la détection <input type="checkbox" id="debug"></label>
   <label>Sensibilité <input type="range" id="sens" min="0" max="100" value="50"></label>
-  <label>Marge autour de la carte <input type="range" id="margin" min="0" max="12" value="2"></label>
+  <label>Marge autour de la carte <input type="range" id="margin" min="0" max="12" value="3"></label>
   <label>Délai avant révélation (s) <input type="range" id="delay" min="3" max="40" value="15"></label>
   <label>Durée du fondu (s) <input type="range" id="fade" min="1" max="8" value="3"></label>
   <small id="vals"></small>
@@ -71,7 +71,7 @@ const view = $('view'), video = document.createElement('video');
 video.playsInline = true; video.muted = true; video.setAttribute('playsinline', '');
 
 // ---------- Settings ----------
-const S = {mirror:false, debug:false, sens:50, margin:2, delay:15, fade:3};
+const S = {mirror:false, debug:false, sens:50, margin:3, delay:15, fade:3};
 try { Object.assign(S, JSON.parse(localStorage.getItem('cm-settings') || '{}')); } catch (e) {}
 const save = () => { try { localStorage.setItem('cm-settings', JSON.stringify(S)); } catch (e) {} };
 const bind = () => {
@@ -192,18 +192,19 @@ function toQuad(H) {
 const dist = (a, b) => Math.hypot(a[0]-b[0], a[1]-b[1]);
 
 // ---------- Détection ----------
-const DW = 192; const dc = document.createElement('canvas'); const dg = dc.getContext('2d', {willReadFrequently: true});
+const DW = 200; const dc = document.createElement('canvas'); const dg = dc.getContext('2d', {willReadFrequently: true});
 let mask = null, lab = null, dbgQuad = null;
-function detect() {
-  const vw = video.videoWidth, vh = video.videoHeight; if (!vw) return null;
+function detect(src) {
+  const vw = src.videoWidth || src.naturalWidth || src.width, vh = src.videoHeight || src.naturalHeight || src.height; if (!vw) return [];
   const W = DW, H = Math.round(DW * vh / vw);
   if (dc.width !== W || dc.height !== H) { dc.width = W; dc.height = H; mask = new Uint8Array(W*H); lab = new Int32Array(W*H); }
-  dg.drawImage(video, 0, 0, W, H);
+  dg.drawImage(src, 0, 0, W, H);
   const d = dg.getImageData(0, 0, W, H).data;
   // Otsu sur la luminance
-  const hist = new Uint32Array(256), L = new Uint8Array(W*H), Sat = new Uint8Array(W*H);
+  const hist = new Uint32Array(256), L = new Uint8Array(W*H), Sat = new Uint8Array(W*H), Skin = new Uint8Array(W*H);
   for (let i = 0, j = 0; i < W*H; i++, j += 4) {
     const r = d[j], g = d[j+1], b = d[j+2], mx = Math.max(r,g,b), mn = Math.min(r,g,b);
+    Skin[i] = (r > g + 14 && r > b + 10 && r > 50) ? 1 : 0;
     const l = (r*77 + g*150 + b*29) >> 8; L[i] = l; Sat[i] = mx - mn; hist[l]++;
   }
   let sum = 0; for (let t = 0; t < 256; t++) sum += t * hist[t];
@@ -214,10 +215,24 @@ function detect() {
   const N = W*H;
   // Méthode 1 : carte plus claire que le fond
   const lt = Math.max(70, thr - 25 * k), st = 70 + 40 * k;
-  for (let i = 0; i < N; i++) mask[i] = (L[i] > lt && Sat[i] < st) ? 1 : 0;
-  const cands = components(mask, W, H);
+  for (let i = 0; i < N; i++) mask[i] = (L[i] > lt && Sat[i] < st && !Skin[i]) ? 1 : 0;
+  const cands = components(mask, W, H, d);
+  // Méthode 1 bis : carte plus sombre que le fond (mur blanc très éclairé)
+  const lt2 = thr + 10 * k;
+  for (let i = 0; i < N; i++) mask[i] = (L[i] < lt2 && L[i] > 60 && Sat[i] < Math.min(st, 45) && !Skin[i]) ? 1 : 0;
+  cands.push(...components(mask, W, H, d));
+  // Méthode 1 ter : 2e seuil d'Otsu dans la partie claire (carte gris clair devant un mur plus blanc, ou l'inverse)
+  { let s2 = 0, n2 = 0; for (let t = thr + 1; t < 256; t++) { s2 += t * hist[t]; n2 += hist[t]; }
+    let sb = 0, wb = 0, bv = 0, thr2 = -1;
+    for (let t = thr + 1; t < 256; t++) { wb += hist[t]; if (!wb) continue; const wf = n2 - wb; if (!wf) break; sb += t * hist[t];
+      const v = wb * wf * (sb / wb - (s2 - sb) / wf) ** 2; if (v > bv) { bv = v; thr2 = t; } }
+    if (thr2 > 0) for (const dark of [1, 0]) {
+      for (let i = 0; i < N; i++) mask[i] = (L[i] > thr && (dark ? L[i] <= thr2 : L[i] > thr2) && Sat[i] < st && !Skin[i]) ? 1 : 0;
+      cands.push(...components(mask, W, H, d));
+    } }
   // Méthode 2 : zones sans contour (marche aussi devant un mur blanc)
-  const B = new Float32Array(N), C = new Float32Array(N);
+  if (!fB || fB.length !== N) { fB = new Float32Array(N); fC = new Float32Array(N); }
+  const B = fB, C = fC; fW = W; fH = H; fD = d; fL = L;
   for (let y = 1; y < H-1; y++) for (let x = 1; x < W-1; x++) {
     const i = y*W + x; B[i] = (L[i]*4 + L[i-1] + L[i+1] + L[i-W] + L[i+W]) / 8;
     const j = i*4; C[i] = d[j+2] - d[j];
@@ -227,7 +242,7 @@ function detect() {
     const i = y*W + x;
     grad[i] = Math.abs(B[i+1] - B[i-1]) + Math.abs(B[i+W] - B[i-W]) + 0.7 * (Math.abs(C[i+1] - C[i-1]) + Math.abs(C[i+W] - C[i-W]));
   }
-  const te = 16 - 7 * k;
+  const te = 13 - 6 * k;
   edge.fill(1);
   for (let y = 1; y < H-1; y++) for (let x = 1; x < W-1; x++) { const i = y*W + x; edge[i] = grad[i] > te ? 1 : 0; }
   // dilatation 1 px des contours, puis masque = pixels "plats"
@@ -236,29 +251,69 @@ function detect() {
     mask[i] = (edge[i] || edge[i-1] || edge[i+1] || edge[i-W] || edge[i+W] || edge[i-W-1] || edge[i-W+1] || edge[i+W-1] || edge[i+W+1]) ? 0 : 1;
   }
   for (let x = 0; x < W; x++) { mask[x] = 0; mask[N - W + x] = 0; } for (let y = 0; y < H; y++) { mask[y*W] = 0; mask[y*W + W - 1] = 0; }
-  cands.push(...components(mask, W, H));
-  if (!cands.length) return null;
-  // Choix : la plus proche de la carte suivie, sinon la plus grande
-  let pick = null;
-  const prevC = quad ? [quad.reduce((s, p) => s + p[0], 0) / 4 * W, quad.reduce((s, p) => s + p[1], 0) / 4 * H] : null;
-  for (const c of cands) {
-    let sc = c.area * c.quality;
-    if (prevC) { const cc = [c.q.reduce((s, p) => s + p[0], 0) / 4, c.q.reduce((s, p) => s + p[1], 0) / 4]; sc /= 1 + dist(cc, prevC) / (0.15 * W); }
-    if (!pick || sc > pick.sc) pick = {sc, q: c.q};
+  cands.push(...components(mask, W, H, d));
+  // Méthode 2 bis : contours épaissis de 2 px (bords flous de mouvement, contour avec des trous)
+  for (let y = 2; y < H-2; y++) for (let x = 2; x < W-2; x++) {
+    const i = y*W + x; let e = 0;
+    for (let dy = -2; dy <= 2 && !e; dy++) for (let dx = -2; dx <= 2; dx++) if (edge[i + dy*W + dx]) { e = 1; break; }
+    mask[i] = e ? 0 : 1;
   }
-  const rq = refine(pick.q, W, H);
-  // Couleur du blanc de la vraie carte (éclairage) pour fondre la fausse carte dans l'image
-  { const Hm = sqToQuad(rq), smp = [];
-    for (let a = 0; a < 9; a++) for (let b = 0; b < 9; b++) { const u = 0.1 + 0.8*a/8, v = 0.1 + 0.8*b/8, z = Hm[6]*u + Hm[7]*v + 1;
-      const x = Math.round((Hm[0]*u + Hm[1]*v + Hm[2]) / z), y = Math.round((Hm[3]*u + Hm[4]*v + Hm[5]) / z);
-      if (x >= 0 && y >= 0 && x < W && y < H) { const j = (y*W + x)*4; smp.push([d[j], d[j+1], d[j+2], d[j] + d[j+1] + d[j+2]]); } }
-    smp.sort((m, n) => n[3] - m[3]); const top = smp.slice(0, Math.max(1, smp.length >> 2));
-    const w = [0, 1, 2].map(c => top.reduce((s2, m) => s2 + m[c], 0) / top.length / 238);
-    if (w.every(Number.isFinite)) tint = tint.map((t0, c) => t0 + (Math.min(1.15, Math.max(0.35, w[c])) - t0) * 0.15); }
-  return orderQuad(rq.map(([x, y]) => [x / W, y / H]), vw / vh);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (x < 2 || y < 2 || x >= W-2 || y >= H-2) mask[y*W + x] = 0;
+  cands.push(...components(mask, W, H, d));
+  if (!cands.length) return [];
+  // Choix : la plus proche de la carte suivie, sinon la plus grande
+  const prevC = meas ? [meas.reduce((s, p) => s + p[0], 0) / 4 * W, meas.reduce((s, p) => s + p[1], 0) / 4 * H] : null;
+  for (const c of cands) {
+    c.sc = c.area * c.quality;
+    if (prevC) { const cc = [c.q.reduce((s, p) => s + p[0], 0) / 4, c.q.reduce((s, p) => s + p[1], 0) / 4]; c.sc /= 1 + dist(cc, prevC) / (0.15 * W); }
+  }
+  cands.sort((m, n) => n.sc - m.sc);
+  const res = [];
+  for (const c of cands.slice(0, 10)) {
+    let rq = refine(c.q, W, H, c.be);
+    if (c.be < 0 && (rq.some(([x, y]) => x < 2 || y < 2 || x > W - 2 || y > H - 2) || !plausible(rq))) continue; // collé au bord : pas une carte entière
+    if (c.be >= 0) { rq = complete(rq, c.be); if (!rq || polyArea(rq) > 0.4 * W * H || !plausible(rq)) continue; }
+    const o = (c.be + 2) % 4, an = c.be >= 0 ? [(rq[o][0] + rq[(o+1)%4][0]) / 2, (rq[o][1] + rq[(o+1)%4][1]) / 2] : null;
+    const ed = c.be >= 0 ? [rq[(o+1)%4][0] - rq[o][0], rq[(o+1)%4][1] - rq[o][1]] : null, el = ed ? Math.hypot(...ed) : 1, nrm = ed ? [-ed[1] / el, ed[0] / el] : null;
+    res.push({q: orderQuad(rq.map(([x, y]) => [x / W, y / H]), vw / vh), partial: c.be >= 0, anchor: an, nrm});
+    if (res.length >= 3) break;
+  }
+  return res;
+}
+let fB = null, fC = null, fW = 0, fH = 0, fD = null, fL = null, bg = null;
+// Modèle du décor (luminance moyenne lente) : une carte qu'on montre diffère du décor, un bout de mur non
+function updateBg() {
+  const W = fW, H = fH, N = W * H;
+  if (!bg || bg.length !== N) { bg = Float32Array.from(fL); return; }
+  let Hm = null;
+  if (meas) { const c = [meas.reduce((s, p) => s + p[0], 0) / 4, meas.reduce((s, p) => s + p[1], 0) / 4];
+    Hm = meas.map(([x, y]) => [(c[0] + (x - c[0]) * 1.15) * W, (c[1] + (y - c[1]) * 1.15) * H]); }
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    if (Hm && inQuad(Hm, x, y)) continue;
+    const i = y * W + x; bg[i] += (fL[i] - bg[i]) * 0.03;
+  }
+}
+function inQuad(Q, x, y) { let s0 = 0; for (let i = 0; i < 4; i++) { const c = cross(Q[i], Q[(i+1)%4], [x, y]); if (!s0) s0 = Math.sign(c); else if (c && Math.sign(c) !== s0) return false; } return true; }
+function fgFrac(qn) {
+  if (!bg) return 1; const W = fW, H = fH, Hm = sqToQuad(qn.map(([x, y]) => [x * W, y * H])); let n = 0, f = 0;
+  for (let a = 0; a < 12; a++) for (let b = 0; b < 12; b++) { const u = (a + 0.5) / 12, v = (b + 0.5) / 12, z = Hm[6]*u + Hm[7]*v + 1;
+    const x = Math.round((Hm[0]*u + Hm[1]*v + Hm[2]) / z), y = Math.round((Hm[3]*u + Hm[4]*v + Hm[5]) / z);
+    if (x < 0 || y < 0 || x >= W || y >= H) continue; n++; if (Math.abs(fL[y*W + x] - bg[y*W + x]) > 16) f++; }
+  return n ? f / n : 0;
+}
+// Couleur du blanc de la vraie carte (éclairage) pour fondre la fausse carte dans l'image
+function sampleTint(qn) {
+  const W = fW, H = fH, d = fD, Hm = sqToQuad(qn.map(([x, y]) => [x * W, y * H])), smp = [];
+  for (let a = 0; a < 9; a++) for (let b = 0; b < 9; b++) { const u = 0.1 + 0.8*a/8, v = 0.1 + 0.8*b/8, z = Hm[6]*u + Hm[7]*v + 1;
+    const x = Math.round((Hm[0]*u + Hm[1]*v + Hm[2]) / z), y = Math.round((Hm[3]*u + Hm[4]*v + Hm[5]) / z);
+    if (x >= 0 && y >= 0 && x < W && y < H) { const j = (y*W + x)*4; smp.push([d[j], d[j+1], d[j+2], d[j] + d[j+1] + d[j+2]]); } }
+  if (!smp.length) return;
+  smp.sort((m, n) => n[3] - m[3]); const top = smp.slice(0, Math.max(1, smp.length >> 2));
+  const w = [0, 1, 2].map(c => top.reduce((s2, m) => s2 + m[c], 0) / top.length / 238);
+  if (w.every(Number.isFinite)) tint = tint.map((t0, c) => t0 + (Math.min(1.15, Math.max(0.35, w[c])) - t0) * 0.15);
 }
 // Affinage : chaque côté est poussé vers la ligne droite de plus fort contraste (le vrai bord de la carte)
-function refine(q, W, H) {
+function refine(q, W, H, be = -1) {
   const g = (x, y) => { x = Math.round(x); y = Math.round(y); return (x < 1 || y < 1 || x >= W-1 || y >= H-1) ? 0 : grad[y*W + x]; };
   const cx = q.reduce((s, p) => s + p[0], 0) / 4, cy = q.reduce((s, p) => s + p[1], 0) / 4;
   const lines = [];
@@ -267,7 +322,7 @@ function refine(q, W, H) {
     let nx = -dy, ny = dx; if ((a[0]+b[0])/2*0 + nx * ((a[0]+b[0])/2 - cx) + ny * ((a[1]+b[1])/2 - cy) < 0) { nx = -nx; ny = -ny; }
     const other = dist(q[(i+1)%4], q[(i+2)%4]), maxT = Math.max(3, 0.18 * other);
     let bestT = 0, bestS = -1;
-    for (let t = -2; t <= maxT; t += 0.5) {
+    for (let t = -2; t <= (i === be ? -2 : maxT); t += 0.5) {
       const v = [];
       for (let k = 0; k < 24; k++) { const f = 0.12 + 0.76 * k / 23; v.push(g(a[0] + dx*len*f + nx*t, a[1] + dy*len*f + ny*t)); }
       v.sort((u, w) => u - w);
@@ -280,37 +335,71 @@ function refine(q, W, H) {
   const out = [0,1,2,3].map(i => inter(lines[(i+3)%4], lines[i]));
   return out.some(p => !p) ? q : out;
 }
-let grad = null, edge = null, tint = [1, 1, 1];
+// Carte partiellement visible : on prolonge les côtés au-delà du bord de l'image selon le format réel d'une carte
+const CARD_AR = 63 / 88;
+function complete(q, be) {
+  const i = be, a = (i + 1) % 4, b = (i + 2) % 4, c = (i + 3) % 4; // q[i]-q[a] = côté au bord, q[b]-q[c] = côté réel
+  const realLen = dist(q[b], q[c]);
+  const u1 = [q[a][0] - q[b][0], q[a][1] - q[b][1]], u2 = [q[i][0] - q[c][0], q[i][1] - q[c][1]];
+  const l1 = Math.hypot(...u1), l2 = Math.hypot(...u2); if (!l1 || !l2) return null;
+  const vis = Math.max(l1, l2);
+  const dx = q[b][0] - q[c][0], dy = q[b][1] - q[c][1];
+  // carte tenue en portrait : côté réel plutôt horizontal = petit côté
+  const shortSide = Math.abs(dx) > Math.abs(dy) * 0.8;
+  let Ls = shortSide ? realLen / CARD_AR : realLen * CARD_AR;
+  if (Ls < vis * 1.02) Ls = shortSide ? realLen * CARD_AR : realLen / CARD_AR;
+  if (Ls < vis * 1.02) return null;
+  const out = q.slice();
+  out[a] = [q[b][0] + u1[0] / l1 * Ls, q[b][1] + u1[1] / l1 * Ls];
+  out[i] = [q[c][0] + u2[0] / l2 * Ls, q[c][1] + u2[1] / l2 * Ls];
+  return out;
+}
+let cStack = null, cMin = null, cMax = null, grad = null, edge = null, tint = [1, 1, 1];
 // Composantes connexes -> quadrilatères candidats (par ligne on garde les extrémités x : suffit pour l'enveloppe convexe)
-function components(mask, W, H) {
-  lab.fill(0); let nl = 0; const out = []; const stack = new Int32Array(W*H);
+function components(mask, W, H, d) {
+  lab.fill(0); let nl = 0; const out = [];
+  if (!cStack || cStack.length !== W*H) { cStack = new Int32Array(W*H); cMin = new Int16Array(H).fill(32767); cMax = new Int16Array(H).fill(-1); }
+  const stack = cStack, rmin = cMin, rmax = cMax;
   for (let s0 = 0; s0 < W*H; s0++) {
     if (!mask[s0] || lab[s0]) continue;
-    nl++; let sp = 0; stack[sp++] = s0; lab[s0] = nl; let area = 0, touch = 0;
-    const rmin = new Int16Array(H).fill(32767), rmax = new Int16Array(H).fill(-1);
+    nl++; let sp = 0; stack[sp++] = s0; lab[s0] = nl; let area = 0, touch = 0, skin = 0, y0 = H, y1 = -1;
     while (sp) {
       const p = stack[--sp], x = p % W, y = (p / W) | 0; area++;
-      if (x < rmin[y]) rmin[y] = x; if (x > rmax[y]) rmax[y] = x;
+      { const j = p*4, r = d[j], g = d[j+1], b = d[j+2]; if (r > g + 18 && r > b + 18 && r > 60) skin++; }
+      if (x < rmin[y]) rmin[y] = x; if (x > rmax[y]) rmax[y] = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
       if (x <= 3 || y <= 3 || x >= W-4 || y >= H-4) touch++;
       if (x > 0 && mask[p-1] && !lab[p-1]) { lab[p-1] = nl; stack[sp++] = p-1; }
       if (x < W-1 && mask[p+1] && !lab[p+1]) { lab[p+1] = nl; stack[sp++] = p+1; }
       if (y > 0 && mask[p-W] && !lab[p-W]) { lab[p-W] = nl; stack[sp++] = p-W; }
       if (y < H-1 && mask[p+W] && !lab[p+W]) { lab[p+W] = nl; stack[sp++] = p+W; }
     }
-    if (area < W*H*0.006 || touch > 0.02 * (W+H)) continue;
+    const reset = () => { for (let y = y0; y <= y1; y++) { rmin[y] = 32767; rmax[y] = -1; } };
+    if (area < W*H*0.006 || skin > 0.35 * area) { reset(); continue; }
     const pts = []; let span = 0;
-    for (let y = 0; y < H; y++) if (rmax[y] >= 0) { span += rmax[y] - rmin[y] + 1; pts.push([rmin[y], y], [rmax[y] + 1, y], [rmin[y], y + 1], [rmax[y] + 1, y + 1]); }
-    if (span < W*H*0.02 || span > W*H*0.7) continue;
+    for (let y = y0; y <= y1; y++) if (rmax[y] >= 0) { span += rmax[y] - rmin[y] + 1; pts.push([rmin[y], y], [rmax[y] + 1, y], [rmin[y], y + 1], [rmax[y] + 1, y + 1]); }
+    reset();
+    if (span < W*H*0.012 || span > W*H*0.7) continue;
     const h = hull(pts); if (h.length < 4) continue;
     const ha = polyArea(h); if (span / ha < 0.8) continue;
     const q = toQuad(h); if (!q) continue;
     const qa = polyArea(q); if (qa < ha * 0.85) continue;
     const e = [0,1,2,3].map(i => dist(q[i], q[(i+1)%4]));
-    const s1 = (e[0] + e[2]) / 2, s2 = (e[1] + e[3]) / 2, ratio = Math.max(s1, s2) / Math.min(s1, s2);
-    if (ratio < 1.15 || ratio > 1.9) continue;
-    // parallélisme approximatif des côtés opposés
-    if (Math.min(e[0], e[2]) / Math.max(e[0], e[2]) < 0.6 || Math.min(e[1], e[3]) / Math.max(e[1], e[3]) < 0.6) continue;
-    out.push({q, area: qa, quality: (span / ha) * (1 - Math.min(0.5, Math.abs(ratio - 1.4)))});
+    // côté collé au bord de l'image = carte qui entre dans le champ
+    const onB = p => p[0] <= 5 ? 1 : p[0] >= W-5 ? 2 : p[1] <= 5 ? 3 : p[1] >= H-5 ? 4 : 0;
+    const bEdges = [0,1,2,3].filter(i => { const a = onB(q[i]), b = onB(q[(i+1)%4]); return a && a === b; });
+    if (touch > 0.02 * (W+H) && bEdges.length !== 1) continue;
+    if (bEdges.length > 1) continue;
+    const be = bEdges.length ? bEdges[0] : -1;
+    if (be < 0) {
+      const s1 = (e[0] + e[2]) / 2, s2 = (e[1] + e[3]) / 2, ratio = Math.max(s1, s2) / Math.min(s1, s2);
+      if (ratio < 1.15 || ratio > 1.9) continue;
+      if (Math.min(e[0], e[2]) / Math.max(e[0], e[2]) < 0.6 || Math.min(e[1], e[3]) / Math.max(e[1], e[3]) < 0.6) continue;
+      out.push({q, be, area: qa, quality: (span / ha) * Math.exp(-(((ratio - 1.4) / 0.3) ** 2)) * (qa > 0.3 * W * H ? 0.4 : 1)});
+    } else {
+      // le côté opposé au bord est réel : longueur comparable au côté du bord
+      const o = (be + 2) % 4; if (e[o] < 0.6 * e[be] || e[o] < 0.04 * W) continue;
+      out.push({q, be, area: qa, quality: 0.7 * (span / ha)});
+    }
   }
   return out;
 }
@@ -328,25 +417,199 @@ function orderQuad(q, ar) {
 }
 
 // ---------- Suivi + chrono ----------
-let quad = null, lastSeen = 0, firstSeen = 0, tStart = 0, revealed = false, seenFrames = 0;
-function track(raw, now) {
-  if (raw) {
-    // Marge : on agrandit depuis le centre pour couvrir les bords réels
-    const cx = raw.reduce((s, p) => s + p[0], 0) / 4, cy = raw.reduce((s, p) => s + p[1], 0) / 4, m = 1 + S.margin / 100;
-    raw = raw.map(([x, y]) => [cx + (x - cx) * m, cy + (y - cy) * m]);
-    if (quad) {
-      // garde la correspondance la plus proche (évite les retournements)
-      let bestR = 0, bestD = 1e9;
-      for (let r = 0; r < 4; r++) { let dd = 0; for (let i = 0; i < 4; i++) dd += dist(quad[i], raw[(i + r) % 4]); if (dd < bestD) { bestD = dd; bestR = r; } }
-      const aligned = [0,1,2,3].map(i => raw[(i + bestR) % 4]);
-      const a = bestD > 0.25 ? 1 : 0.55;
-      quad = quad.map((p, i) => [p[0] + (aligned[i][0] - p[0]) * a, p[1] + (aligned[i][1] - p[1]) * a]);
-    } else quad = raw;
-    lastSeen = now; seenFrames++;
-    if (!tStart && seenFrames >= 3) tStart = now;
-  } else if (now - lastSeen > 700) { quad = null; seenFrames = 0; }
+// meas = position mesurée (coins, coordonnées 0..1), quad = position affichée (avec marge)
+let dbgPath = '', refArea = 0, alt = 0, confirmed = false, quad = null, meas = null, vel = null, lastT = 0, lastSeen = 0, tStart = 0, revealed = false, seenFrames = 0, pending = null;
+// Échantillonnage bilinéaire de la luminance lissée et de la chroma
+function samp(A, x, y) {
+  const W = fW, H = fH; if (x < 0 || y < 0 || x > W - 2 || y > H - 2) return NaN;
+  const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, i = y0 * W + x0;
+  return (A[i] * (1 - fx) + A[i+1] * fx) * (1 - fy) + (A[i+W] * (1 - fx) + A[i+W+1] * fx) * fy;
+}
+function edgeAt(x, y, nx, ny) {
+  const b = samp(fB, x + nx, y + ny) - samp(fB, x - nx, y - ny), c = samp(fC, x + nx, y + ny) - samp(fC, x - nx, y - ny);
+  const b2 = samp(fB, x + 2*nx, y + 2*ny) - samp(fB, x - 2*nx, y - 2*ny);
+  return Math.max(Math.abs(b), 0.6 * Math.abs(b2)) + 0.7 * Math.abs(c);
+}
+// Suivi par les bords : chaque côté est recherché autour de sa position prédite, puis ajusté par une droite
+function trackEdges(predN) {
+  const W = fW, H = fH, P = predN.map(([x, y]) => [x * W, y * H]);
+  const cx = P.reduce((s, p) => s + p[0], 0) / 4, cy = P.reduce((s, p) => s + p[1], 0) / 4;
+  const lens = [0,1,2,3].map(i => dist(P[i], P[(i+1)%4])), short = Math.min(...lens);
+  const R = Math.min(18, Math.max(5, 0.16 * short)), thr = 12 - 5 * (S.sens - 50) / 50;
+  const lines = [];
+  for (let i = 0; i < 4; i++) {
+    const A = P[i], Bp = P[(i+1)%4], len = lens[i], dx = (Bp[0]-A[0]) / len, dy = (Bp[1]-A[1]) / len;
+    let nx = -dy, ny = dx; if (nx * ((A[0]+Bp[0])/2 - cx) + ny * ((A[1]+Bp[1])/2 - cy) < 0) { nx = -nx; ny = -ny; }
+    const pts = [];
+    for (let k = 0; k < 36; k++) {
+      const f = 0.05 + 0.9 * k / 35, px = A[0] + dx * len * f, py = A[1] + dy * len * f;
+      let bt = 0, bs = -1, prev = NaN, vals = [];
+      for (let t = -R; t <= R; t += 0.5) { const v = edgeAt(px + nx * t, py + ny * t, nx, ny); vals.push(v); }
+      for (let j = 1; j < vals.length - 1; j++) {
+        const v = vals[j]; if (!(v >= thr) || v < vals[j-1] || v < vals[j+1]) continue;
+        const t = -R + j * 0.5, sc = v * (1 - 0.45 * Math.abs(t) / R);
+        if (sc > bs) { bs = sc; const den = vals[j-1] - 2 * v + vals[j+1]; bt = t + (den < 0 ? 0.25 * (vals[j-1] - vals[j+1]) / den : 0); }
+      }
+      if (bs > 0) pts.push([px + nx * bt, py + ny * bt]);
+    }
+    lines.push(fitLine(pts, [dx, dy], len) );
+  }
+  const ok = lines.filter(Boolean).length; if (ok < 2) return null;
+  // côtés non vus (hors champ, cachés par la main) : on décale la prédiction comme les côtés vus
+  let a11 = 0, a12 = 0, a22 = 0, b1 = 0, b2 = 0;
+  const pl = [0,1,2,3].map(i => { const A = P[i], Bp = P[(i+1)%4], l = lens[i]; return {p: [(A[0]+Bp[0])/2, (A[1]+Bp[1])/2], d: [(Bp[0]-A[0])/l, (Bp[1]-A[1])/l]}; });
+  lines.forEach((L, i) => { if (!L) return; const n = [-pl[i].d[1], pl[i].d[0]], dd = n[0] * (L.p[0] - pl[i].p[0]) + n[1] * (L.p[1] - pl[i].p[1]);
+    a11 += n[0]*n[0]; a12 += n[0]*n[1]; a22 += n[1]*n[1]; b1 += n[0]*dd; b2 += n[1]*dd; });
+  const det = a11 * a22 - a12 * a12; let T = [0, 0];
+  if (Math.abs(det) > 0.05) T = [(a22 * b1 - a12 * b2) / det, (a11 * b2 - a12 * b1) / det];
+  else if (a11 + a22 > 0) T = [b1 / (a11 + a22), b2 / (a11 + a22)];
+  const L4 = lines.map((L, i) => L || {p: [pl[i].p[0] + T[0], pl[i].p[1] + T[1]], d: pl[i].d});
+  const inter = (l1, l2) => { const den = l1.d[0]*l2.d[1] - l1.d[1]*l2.d[0]; if (Math.abs(den) < 0.2) return null; const t = ((l2.p[0]-l1.p[0])*l2.d[1] - (l2.p[1]-l1.p[1])*l2.d[0]) / den; return [l1.p[0] + l1.d[0]*t, l1.p[1] + l1.d[1]*t]; };
+  const Q = [0,1,2,3].map(i => inter(L4[(i+3)%4], L4[i]));
+  if (Q.some(q => !q)) return null;
+  for (let i = 0; i < 4; i++) { if (cross(Q[i], Q[(i+1)%4], Q[(i+2)%4]) * cross(P[0], P[1], P[2]) <= 0) return null; if (dist(Q[i], P[i]) > 0.6 * short + 3) return null; }
+  const ar = polyArea(Q) / polyArea(P), ra = refArea ? polyArea(Q) / (refArea * W * H) : 1;
+  if (ar < 0.85 || ar > 1.18 || ra < 0.7 || ra > 1.4 || polyArea(Q) > 0.6 * W * H || !plausible(Q)) return null;
+  return {q: Q.map(([x, y]) => [x / W, y / H]), seen: ok};
+}
+// Forme plausible pour une carte vue en perspective modérée (coordonnées en px de détection)
+function plausible(Q) {
+  const e = [0,1,2,3].map(i => dist(Q[i], Q[(i+1)%4]));
+  if (Math.min(e[0], e[2]) / Math.max(e[0], e[2]) < 0.6 || Math.min(e[1], e[3]) / Math.max(e[1], e[3]) < 0.6) return false;
+  const r = ((e[0] + e[2]) / 2) / ((e[1] + e[3]) / 2), ratio = Math.max(r, 1 / r);
+  return ratio > 1.1 && ratio < 2.0;
+}
+function fitLine(pts, d0, len) {
+  if (pts.length < 8) return null;
+  let P = pts, line = null;
+  for (let it = 0; it < 3; it++) {
+    const n = P.length; if (n < 8) return null;
+    const mx = P.reduce((s, p) => s + p[0], 0) / n, my = P.reduce((s, p) => s + p[1], 0) / n;
+    let sxx = 0, sxy = 0, syy = 0; for (const [x, y] of P) { sxx += (x-mx)**2; sxy += (x-mx)*(y-my); syy += (y-my)**2; }
+    const th = 0.5 * Math.atan2(2 * sxy, sxx - syy); let d = [Math.cos(th), Math.sin(th)];
+    if (d[0] * d0[0] + d[1] * d0[1] < 0) d = [-d[0], -d[1]];
+    line = {p: [mx, my], d};
+    const res = pts.map(([x, y]) => Math.abs(-d[1] * (x - mx) + d[0] * (y - my)));
+    const med = res.slice().sort((a, b) => a - b)[res.length >> 1];
+    P = pts.filter((_, k) => res[k] < Math.max(1.2, 2.5 * med));
+  }
+  if (P.length < 8) return null;
+  // les points retenus doivent couvrir une bonne partie du côté, et l'angle rester proche
+  const pr = P.map(([x, y]) => (x - line.p[0]) * line.d[0] + (y - line.p[1]) * line.d[1]);
+  if (Math.max(...pr) - Math.min(...pr) < 0.3 * len) return null;
+  if (line.d[0] * d0[0] + line.d[1] * d0[1] < Math.cos(0.35)) return null;
+  return line;
+}
+// Soutien d'un quadrilatère par les contours de l'image (moyenne robuste par côté, côtés hors champ ignorés)
+function support(qn) {
+  const W = fW, H = fH, P = qn.map(([x, y]) => [x * W, y * H]); let tot = 0, n = 0;
+  const cx = P.reduce((s, p) => s + p[0], 0) / 4, cy = P.reduce((s, p) => s + p[1], 0) / 4;
+  for (let i = 0; i < 4; i++) {
+    const A = P[i], Bp = P[(i+1)%4], len = dist(A, Bp), dx = (Bp[0]-A[0]) / len, dy = (Bp[1]-A[1]) / len;
+    let nx = -dy, ny = dx; if (nx * ((A[0]+Bp[0])/2 - cx) + ny * ((A[1]+Bp[1])/2 - cy) < 0) { nx = -nx; ny = -ny; }
+    const v = [];
+    for (let k = 0; k < 30; k++) { const f = 0.08 + 0.84 * k / 29; let m = -1;
+      for (const t of [-1, -0.5, 0, 0.5, 1]) { const e = edgeAt(A[0] + dx*len*f + nx*t, A[1] + dy*len*f + ny*t, nx, ny); if (e > m) m = e; }
+      if (m >= 0) v.push(m); }
+    if (v.length < 10) continue;
+    v.sort((a, b) => a - b); const mid = v.slice(v.length >> 2, v.length - (v.length >> 2));
+    tot += mid.reduce((s, x) => s + x, 0) / mid.length; n++;
+  }
+  return n >= 2 ? tot / n : 0;
+}
+function clipPoly(subj, clip) { // polygones convexes, même sens
+  let out = subj; const sgn = Math.sign(cross(clip[0], clip[1], clip[2]));
+  for (let i = 0; i < clip.length && out.length; i++) {
+    const A = clip[i], Bq = clip[(i+1)%clip.length], inp = out; out = [];
+    const ins = p => sgn * cross(A, Bq, p) >= 0;
+    for (let j = 0; j < inp.length; j++) {
+      const P1 = inp[j], P2 = inp[(j+1)%inp.length];
+      const i1 = ins(P1), i2 = ins(P2);
+      if (i1) out.push(P1);
+      if (i1 !== i2) { const c1 = cross(A, Bq, P1), c2 = cross(A, Bq, P2), t = c1 / (c1 - c2); out.push([P1[0] + (P2[0]-P1[0])*t, P1[1] + (P2[1]-P1[1])*t]); }
+    }
+  }
+  return out;
+}
+function iou(a, b) { const I = clipPoly(a, b), ia = I.length > 2 ? polyArea(I) : 0; return ia / (polyArea(a) + polyArea(b) - ia); }
+function alignTo(ref, q) { // même ordre de coins que ref (rotation de 0 ou 180°)
+  let best = q, bd = 1e9;
+  for (const r of [0, 1, 2, 3]) { const c = [0,1,2,3].map(i => q[(i + r) % 4]); const dd = c.reduce((s, p, i) => s + dist(p, ref[i]), 0); if (dd < bd) { bd = dd; best = c; } }
+  return best;
+}
+// Objets immobiles du décor (cadre, fenêtre…) qui ressemblent à une carte : repérés puis ignorés
+let statics = [];
+function markStatics(dets, now) {
+  for (const c of dets) {
+    const e = statics.find(z => iou(z.q0, c.q) > 0.6);
+    if (e) { e.tl = now; c.isStatic = now - e.t0 > 600; } else statics.push({q0: c.q, t0: now, tl: now});
+  }
+  statics = statics.filter(z => now - z.tl < 2000).slice(-20);
+}
+function track(dets, now) {
+  const dt = lastT ? Math.min(100, now - lastT) : 33; lastT = now;
+  let m = null;
+  markStatics(dets, now);
+  for (const c of dets) c.fg = fgFrac(c.q);
+  updateBg();
+  if (meas && !confirmed) { const self = dets.find(c => iou(alignTo(meas, c.q), meas) > 0.5); if (self && self.isStatic) { meas = null; vel = null; quad = null; seenFrames = 0; } }
+  dets = dets.filter(c => !c.isStatic || (meas && confirmed && iou(alignTo(meas, c.q), meas) > 0.5));
+  const full = dets.find(c => !c.partial);
+  if (meas) {
+    const pred = vel ? meas.map(p => [p[0] + vel[0] * dt * 0.9, p[1] + vel[1] * dt * 0.9]) : meas;
+    // 1) carte entière détectée sur cette image : mesure directe, sans retard
+    if (full) {
+      const qd = alignTo(pred, full.q);
+      if (iou(qd, pred) > 0.15 || now - lastSeen > 250 || !confirmed) { m = qd; alt = 0; confirmed = true; refArea = polyArea(qd); }
+      else if (full.fg > 0.3 && ++alt >= 3) { m = qd; vel = null; alt = 0; refArea = polyArea(qd); }
+    }
+    // 2) sinon (doigts, bord de l'image, flou) : suivi des bords autour de la position prédite
+    if (!m) {
+      const tr = trackEdges(pred), pd = dets.find(c => c.partial && c.fg > 0.3 && iou(alignTo(pred, c.q), pred) > 0.2);
+      const pq = pd ? alignTo(pred, pd.q) : null;
+      // 3) détection partielle au même endroit : on garde ce qui colle le mieux aux contours
+      m = tr && pq ? (support(pq) > support(tr.q) ? pq : tr.q) : (tr ? tr.q : pq);
+    }
+  } else if (full && full.fg > 0.3) { m = full.q; pending = null; confirmed = true; refArea = polyArea(full.q); }
+  else {
+    // carte qui entre dans le champ : vue 2 images de suite et en mouvement (le décor, lui, est immobile)
+    const np = [];
+    for (const c of dets) {
+      if (!c.partial) continue;
+      const pv = (pending || []).find(p => iou(c.q, p.last) > 0.3);
+      const e = pv ? {first: pv.first, a0: pv.a0, last: c.q, n: pv.n + 1} : {first: c.q, a0: c.anchor, last: c.q, n: 1};
+      const mv = Math.abs((c.anchor[0] - e.a0[0]) * c.nrm[0] + (c.anchor[1] - e.a0[1]) * c.nrm[1]); // le bord réel avance (les coins prolongés, eux, tremblent)
+      if (!m && e.n >= 2 && mv > 2.5 && c.fg > 0.45) { m = c.q; confirmed = false; refArea = polyArea(c.q); }
+      np.push(e);
+    }
+    pending = m ? null : np;
+  }
+  dbgPath = m ? (m === (full && full.q) ? 'full' : 'other') : 'none';
+  if (m) {
+    if (meas && dt > 0) { // vitesse = translation moyenne (une vitesse par coin déformerait la carte)
+      const nv = [0, 1].map(c => m.reduce((s2, p, k) => s2 + p[c] - meas[k][c], 0) / 4 / dt).map(v => Math.max(-0.002, Math.min(0.002, v)));
+      vel = vel ? vel.map((v, c) => v * 0.3 + nv[c] * 0.7) : nv; }
+    meas = m; lastSeen = now; seenFrames++;
+    if (!tStart && seenFrames >= 2) tStart = now;
+    sampleTint(m);
+  } else if (meas) {
+    const lost = now - lastSeen;
+    if (lost < 200 && vel) meas = meas.map(p => [p[0] + vel[0] * dt * 0.8, p[1] + vel[1] * dt * 0.8]);
+    else vel = null;
+    if (lost > 700) { meas = null; vel = null; quad = null; seenFrames = 0; return; }
+  }
+  if (!meas) return;
+  // affichage : marge + lissage seulement quand la carte est presque immobile (pas de retard en mouvement)
+  const cx = meas.reduce((s, p) => s + p[0], 0) / 4, cy = meas.reduce((s, p) => s + p[1], 0) / 4, k = 1 + S.margin / 100;
+  const target = meas.map(([x, y]) => [cx + (x - cx) * k, cy + (y - cy) * k]);
+  if (!quad) { quad = target; return; }
+  const mv = target.reduce((s, p, i) => s + dist(p, quad[i]), 0) / 4;
+  if (mv > 0.12) { quad = target; return; }
+  const a = Math.min(1, 0.5 + mv * 120);
+  quad = quad.map((p, i) => [p[0] + (target[i][0] - p[0]) * a, p[1] + (target[i][1] - p[1]) * a]);
 }
 function resetTrick() { tStart = 0; revealed = false; seenFrames = 0; }
+function resetTrack() { statics = []; bg = null; refArea = 0; quad = null; meas = null; vel = null; lastT = 0; lastSeen = -1e9; pending = null; resetTrick(); }
 let lastTap = 0;
 view.addEventListener('pointerdown', () => { const n = performance.now(); if (n - lastTap < 350) resetTrick(); lastTap = n; });
 
@@ -357,7 +620,7 @@ let detectBusy = false;
 function frame(now) {
   requestAnimationFrame(frame);
   if (video.readyState < 2) return;
-  const raw = detect(); track(raw, now);
+  const det = detect(video), raw = det[0] ? det[0].q : null; track(det, now);
   $('dot').style.background = raw ? '#3c6' : (quad ? '#ca3' : '#555');
   // Cadrage "cover"
   const va = video.videoWidth / video.videoHeight, ca = view.width / view.height;
@@ -408,7 +671,7 @@ $('defcard').onclick = () => { try { localStorage.removeItem('cm-card'); } catch
 $('gear').onclick = () => { $('panel').hidden = false; };
 $('close').onclick = () => { $('panel').hidden = true; };
 $('reset').onclick = () => { resetTrick(); $('panel').hidden = true; };
-window.__cm = {state: () => ({quad, tStart, seenFrames})};
+window.__cm = {state: () => ({quad, tStart, seenFrames}), test: (img, t) => { const det = detect(img); track(det, t); return {raw: det[0] ? det[0].q : null, quad, meas, dets: det, st: det.map(c => +(c.fg || 0).toFixed(2)).concat([dbgPath])}; }, reset: resetTrack};
 }
 </script>
 </body>
