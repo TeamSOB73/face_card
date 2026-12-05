@@ -207,6 +207,7 @@ function detect(src, light = false) {
     { const cr = 128 + 0.5*r - 0.4187*g - 0.0813*b, cb = 128 - 0.1687*r - 0.3313*g + 0.5*b; Skin[i] = (cr > 138 && cr < 175 && cb > 80 && cb < 130 && r > 60 && r > g + 12) ? 1 : 0; }
     const l = (r*77 + g*150 + b*29) >> 8; L[i] = l; Sat[i] = mx - mn; hist[l]++;
   }
+  { let c = 0; fP95 = 255; for (let t = 255; t >= 0; t--) { c += hist[t]; if (c > 0.05 * W * H) { fP95 = t; break; } } } fSat = Sat;
   let sum = 0; for (let t = 0; t < 256; t++) sum += t * hist[t];
   let sB = 0, wB = 0, best = 0, thr = 128;
   for (let t = 0; t < 256; t++) { wB += hist[t]; if (!wB) continue; const wF = W*H - wB; if (!wF) break; sB += t*hist[t];
@@ -301,7 +302,22 @@ function handNear(qn) {
       for (const o of [3, 6, 9]) { const x = Math.round(x0 + dx / l * o), y = Math.round(y0 + dy / l * o); if (x < 0 || y < 0 || x >= W || y >= H) continue; n++; if (fS[y*W + x]) h++; } } }
   return n ? h / n : 0;
 }
-let fS = null, fB = null, fC = null, fW = 0, fH = 0, fD = null, fL = null, bg = null, bgAge = 0;
+// Une carte vue de face est surtout blanche : part de l'intérieur claire et peu colorée (une manche, un meuble, non)
+function whiteness(qn) { return cardLook(qn).ok ? 1 : 0; }
+// Apparence d'une face de carte : fond clair et peu coloré, avec quelques motifs (enseignes, valeur). Un mur uni, une manche, non.
+function cardLook(qn) {
+  const W = fW, H = fH, Hm = sqToQuad(qn.map(([x, y]) => [x * W, y * H])); let n = 0, w = 0, ink = 0;
+  const pts = [];
+  for (let a = 0; a < 14; a++) for (let b = 0; b < 14; b++) { const u = 0.1 + 0.8 * a / 13, v = 0.1 + 0.8 * b / 13, z = Hm[6]*u + Hm[7]*v + 1;
+    const x = Math.round((Hm[0]*u + Hm[1]*v + Hm[2]) / z), y = Math.round((Hm[3]*u + Hm[4]*v + Hm[5]) / z);
+    if (x < 0 || y < 0 || x >= W || y >= H) continue; pts.push(y*W + x); }
+  if (pts.length < 12) return {ok: false, w: 0, ink: 0};
+  const ls = pts.map(i => fL[i]).sort((p, q) => p - q), ref = ls[Math.floor(ls.length * 0.8)]; // blanc de la carte
+  for (const i of pts) { n++; if (fL[i] >= 0.8 * ref && fSat[i] < 55) w++; else if (fL[i] < 0.72 * ref || fSat[i] > 70) ink++; }
+  w /= n; ink /= n;
+  return {ok: ref >= 0.35 * fP95 && w > 0.3 && ink > 0.025 && ink < 0.65, w, ink, ref};
+}
+let fP95 = 255, fSat = null, fS = null, fB = null, fC = null, fW = 0, fH = 0, fD = null, fL = null, bg = null, bgAge = 0;
 // Modèle du décor (luminance moyenne lente) : une carte qu'on montre diffère du décor, un bout de mur non
 function updateBg() {
   const W = fW, H = fH, N = W * H;
@@ -440,7 +456,7 @@ function orderQuad(q, ar) {
 
 // ---------- Suivi + chrono ----------
 // meas = position mesurée (coins, coordonnées 0..1), quad = position affichée (avec marge)
-let dbgPath = '', refArea = 0, alt = 0, confirmed = false, quad = null, meas = null, vel = null, lastT = 0, lastSeen = 0, tStart = 0, revealed = false, seenFrames = 0, pending = null;
+let dbgDets = [], notWhite = 0, dbgPath = '', refArea = 0, alt = 0, confirmed = false, quad = null, meas = null, vel = null, lastT = 0, lastSeen = 0, tStart = 0, revealed = false, seenFrames = 0, pending = null;
 // Échantillonnage bilinéaire de la luminance lissée et de la chroma
 function samp(A, x, y) {
   const W = fW, H = fH; if (x < 0 || y < 0 || x > W - 2 || y > H - 2) return NaN;
@@ -572,7 +588,9 @@ function track(dets, now) {
   const dt = lastT ? Math.min(100, now - lastT) : 33; lastT = now;
   let m = null;
   markStatics(dets, now);
-  for (const c of dets) { c.fg = fgFrac(c.q); c.hand = handNear(c.q); }
+  for (const c of dets) { c.fg = fgFrac(c.q); c.hand = handNear(c.q); c.white = whiteness(c.q); }
+  for (const c of dets) c.look = cardLook(c.q); dbgDets = dets.map(c => ({p: c.partial, fg: +c.fg.toFixed(2), hand: +c.hand.toFixed(2), w: +c.look.w.toFixed(2), ink: +c.look.ink.toFixed(2), ok: c.look.ok, ref: c.look.ref, wh: c.white, q: c.q.map(v => v.map(z => +z.toFixed(2)))}));
+  dets = dets.filter(c => c.white > 0.5 && (!c.partial || polyArea(c.q) < 0.3));
   updateBg();
   if (meas && !confirmed) { const self = dets.find(c => iou(alignTo(meas, c.q), meas) > 0.5); if (self && self.isStatic) { meas = null; vel = null; quad = null; euro = null; seenFrames = 0; } }
   dets = dets.filter(c => !c.isStatic || (meas && confirmed && iou(alignTo(meas, c.q), meas) > 0.5));
@@ -603,7 +621,7 @@ function track(dets, now) {
       const pv = (pending || []).find(p => iou(c.q, p.last) > 0.3);
       const e = pv ? {first: pv.first, a0: pv.a0, last: c.q, n: pv.n + 1} : {first: c.q, a0: c.anchor, last: c.q, n: 1};
       const mv = Math.abs((c.anchor[0] - e.a0[0]) * c.nrm[0] + (c.anchor[1] - e.a0[1]) * c.nrm[1]); // le bord réel avance (les coins prolongés, eux, tremblent)
-      if (!m && ((e.n >= 2 && mv > 1.5 && c.fg > 0.45) || c.fg > 0.75 || (c.hand > 0.1 && c.fg > 0.5))) { m = c.q; confirmed = false; refArea = polyArea(c.q); }
+      if (!m && ((e.n >= 2 && mv > 1.5 && c.fg > 0.45) || c.fg > 0.75 || (c.hand > 0.03 && c.fg > 0.3) || (e.n >= 2 && c.hand > 0.03))) { m = c.q; confirmed = false; refArea = polyArea(c.q); }
       np.push(e);
     }
     pending = m ? null : np;
@@ -611,6 +629,7 @@ function track(dets, now) {
   dbgPath = m ? (m === (full && full.q) ? 'full' : 'other') : 'none';
   // Affinage sous-pixel : chaque côté est réajusté par une droite sur le contour réel (réduit le tremblement)
   if (m) { for (let it = 0; it < 2; it++) { const f = trackEdges(m, 3); if (f && iou(f.q, m) > 0.8) m = f.q; } }
+  if (m && whiteness(m) < 0.45) { if (++notWhite >= 2) { m = null; meas = null; vel = null; quad = null; euro = null; seenFrames = 0; confirmed = false; } else m = null; } else notWhite = 0;
   if (m) {
     if (meas && dt > 0) { // vitesse = translation moyenne (une vitesse par coin déformerait la carte)
       const nv = [0, 1].map(c => m.reduce((s2, p, k) => s2 + p[c] - meas[k][c], 0) / 4 / dt).map(v => Math.max(-0.002, Math.min(0.002, v)));
@@ -707,7 +726,7 @@ $('defcard').onclick = () => { try { localStorage.removeItem('cm-card'); } catch
 $('gear').onclick = () => { $('panel').hidden = false; };
 $('close').onclick = () => { $('panel').hidden = true; };
 $('reset').onclick = () => { resetTrick(); $('panel').hidden = true; };
-window.__cm = {EURO, S, state: () => ({quad, tStart, seenFrames}), test: (img, t) => { fc++; const light = meas && confirmed && lastGood && fc % 3 !== 0; const det = detect(img, light); track(det, t); lastGood = !!meas && t - lastSeen < 1; return {raw: det[0] ? det[0].q : null, quad, meas, dets: det, st: det.map(c => [+(c.fg || 0).toFixed(2), +(c.hand || 0).toFixed(2), c.isStatic ? 1 : 0]).concat([dbgPath])}; }, reset: resetTrack};
+window.__cm = {EURO, S, state: () => ({quad, tStart, seenFrames}), dbg: () => [dbgDets, fP95, dbgPath, !!meas, confirmed, notWhite, JSON.stringify(pending && pending.map(e => e.n))], test: (img, t) => { fc++; const light = meas && confirmed && lastGood && fc % 3 !== 0; const det = detect(img, light); track(det, t); lastGood = !!meas && t - lastSeen < 1; return {raw: det[0] ? det[0].q : null, quad, meas, dets: det, st: det.map(c => [+(c.fg || 0).toFixed(2), +(c.hand || 0).toFixed(2), c.isStatic ? 1 : 0]).concat([dbgPath])}; }, reset: resetTrack};
 }
 </script>
 </body>
