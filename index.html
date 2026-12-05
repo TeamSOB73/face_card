@@ -317,53 +317,6 @@ function cardLook(qn) {
   w /= n; ink /= n;
   return {ok: ref >= 0.35 * fP95 && w > 0.3 && ink > 0.025 && ink < 0.65, w, ink, ref};
 }
-// Carte qui entre par le HAUT de l'image : on repère son bord inférieur (une ligne nouvelle par rapport au décor,
-// claire au-dessus, décor inchangé en dessous, main juste à côté) avant même que les enseignes soient visibles
-let dbgTop = null;
-function topEntry() {
-  dbgTop = null;
-  if (!bg || bgAge < 5 || !fB || !fS) return null;
-  const W = fW, H = fH, B = fB, L = fL, Sat = fSat, Sk = fS, yMax = Math.floor(0.3 * H), ev = new Float32Array(W).fill(-1);
-  let lv = 0; { const t = []; for (let y = 0; y < yMax; y += 3) for (let x = 0; x < W; x += 3) t.push(bg[y*W + x]); t.sort((a, b) => a - b); lv = t[Math.floor(t.length * 0.7)]; }
-  for (let x = 2; x < W - 2; x++) {
-    for (let y = 2; y < yMax; y++) {
-      const i = y*W + x; if (Sk[i]) continue;
-      const gy = Math.abs(B[i+W] - B[i-W]), gx = Math.abs(B[i+1] - B[i-1]);
-      if (gy < 9 || gy < 1.3 * gx) continue;
-      const bgy = Math.abs(bg[i+W] - bg[i-W]); if (bgy > 0.5 * gy) continue; // ce bord existait déjà dans le décor
-      let below = 0; for (let k = 2; k <= 5; k++) { const j = (y + k)*W + x; if (Math.abs(L[j] - bg[j]) < 14 && !Sk[j]) below++; }
-      if (below < 3) continue; // en dessous : le décor, inchangé
-      let ok = 0, nk = 0; for (let k = 1; k <= Math.min(3, y); k++) { const j = (y - k)*W + x; nk++; if (L[j] >= 0.45 * lv && Sat[j] <= 60 && !Sk[j]) ok++; }
-      if (nk && ok >= Math.max(1, nk - 1)) ev[x] = y + 0.5; // au-dessus : clair et peu coloré (face de carte), ni manche ni main
-      break;
-    }
-  }
-  // plus longue suite de colonnes au bord continu
-  let best = null;
-  for (let x = 2; x < W - 2; x++) {
-    if (ev[x] < 0) continue; let x1 = x, gap = 0, xs = [x];
-    for (let z = x + 1; z < W - 2; z++) { if (ev[z] >= 0 && Math.abs(ev[z] - ev[xs[xs.length-1]]) <= 1.5) { xs.push(z); x1 = z; gap = 0; } else if (++gap > 6) break; }
-    if (!best || xs.length > best.length) best = xs; x = x1;
-  }
-  if (!best) return null;
-  const x0 = best[0], x1 = best[best.length - 1], len = x1 - x0 + 1;
-  dbgTop = {x0, x1, n: best.length, ev: Array.from(ev.slice(66, 110))};
-  if (len < 0.08 * W || len > 0.5 * W || best.length < 0.6 * len) return null;
-  // droite des moindres carrés y = a + b x
-  let sx = 0, sy = 0, sxx = 0, sxy = 0; for (const x of best) { sx += x; sy += ev[x]; sxx += x*x; sxy += x*ev[x]; }
-  const n = best.length, b = (n*sxy - sx*sy) / (n*sxx - sx*sx || 1), a = (sy - b*sx) / n;
-  if (Math.abs(b) > 0.4) return null;
-  // tenue par une main : à une extrémité, juste à côté, un objet nouveau (main, doigts) qui monte jusqu'au bord haut
-  const handAt = (xe, sg) => { let h = 0, t = 0; for (let dx = 2; dx <= 8; dx++) { const x = xe + sg*dx; if (x < 0 || x >= W) continue; for (let y = 0; y <= a + b*xe && y < H; y++) { const j = y*W + x; t++; if (Sk[j] || Math.abs(L[j] - bg[j]) > 20) h++; } } return t ? h / t : 0; };
-  const hand = Math.max(handAt(x0, -1), handAt(x1, 1));
-  const yb = a + b * (x0 + x1) / 2;
-  dbgTop = {x0, x1, n, yb: +yb.toFixed(1), b: +b.toFixed(2), hand: +hand.toFixed(2), lv};
-  if (hand < 0.5 || yb < 1.5) return null;
-  const Lc = len / CARD_AR; if (yb > 0.5 * Lc) return null; // déjà bien entrée : les autres méthodes s'en chargent
-  const BL = [x0, a + b*x0], BR = [x1 + 1, a + b*(x1 + 1)], nl = Math.hypot(1, b), up = [b / nl, -1 / nl];
-  const q = [[BL[0] + up[0]*Lc, BL[1] + up[1]*Lc], [BR[0] + up[0]*Lc, BR[1] + up[1]*Lc], BR, BL];
-  return {q: orderQuad(q.map(([x, y]) => [x / W, y / H]), W / H), yb: yb / H, x0: x0 / W, x1: (x1 + 1) / W};
-}
 let fP95 = 255, fSat = null, fS = null, fB = null, fC = null, fW = 0, fH = 0, fD = null, fL = null, bg = null, bgAge = 0;
 // Modèle du décor (luminance moyenne lente) : une carte qu'on montre diffère du décor, un bout de mur non
 function updateBg() {
@@ -503,7 +456,7 @@ function orderQuad(q, ar) {
 
 // ---------- Suivi + chrono ----------
 // meas = position mesurée (coins, coordonnées 0..1), quad = position affichée (avec marge)
-let lastTop = null, dbgDets = [], notWhite = 0, dbgPath = '', refArea = 0, alt = 0, confirmed = false, quad = null, meas = null, vel = null, lastT = 0, lastSeen = 0, tStart = 0, revealed = false, seenFrames = 0, pending = null;
+let dbgDets = [], notWhite = 0, dbgPath = '', refArea = 0, alt = 0, confirmed = false, quad = null, meas = null, vel = null, lastT = 0, lastSeen = 0, tStart = 0, revealed = false, seenFrames = 0, pending = null;
 // Échantillonnage bilinéaire de la luminance lissée et de la chroma
 function samp(A, x, y) {
   const W = fW, H = fH; if (x < 0 || y < 0 || x > W - 2 || y > H - 2) return NaN;
@@ -638,7 +591,6 @@ function track(dets, now) {
   for (const c of dets) { c.fg = fgFrac(c.q); c.hand = handNear(c.q); c.white = whiteness(c.q); }
   for (const c of dets) c.look = cardLook(c.q); dbgDets = dets.map(c => ({p: c.partial, fg: +c.fg.toFixed(2), hand: +c.hand.toFixed(2), w: +c.look.w.toFixed(2), ink: +c.look.ink.toFixed(2), ok: c.look.ok, ref: c.look.ref, wh: c.white, q: c.q.map(v => v.map(z => +z.toFixed(2)))}));
   dets = dets.filter(c => c.white > 0.5 && (!c.partial || polyArea(c.q) < 0.3));
-  const tp = topEntry(), prevTop = lastTop; lastTop = tp; dbgTop = dbgTop && Object.assign(dbgTop, {ok: !!tp}); let fromTop = false;
   updateBg();
   if (meas && !confirmed) { const self = dets.find(c => iou(alignTo(meas, c.q), meas) > 0.5); if (self && self.isStatic) { meas = null; vel = null; quad = null; euro = null; seenFrames = 0; } }
   dets = dets.filter(c => !c.isStatic || (meas && confirmed && iou(alignTo(meas, c.q), meas) > 0.5));
@@ -653,8 +605,6 @@ function track(dets, now) {
       if (iou(qd, pred) > 0.15 || now - lastSeen > 250 || !confirmed) { m = qd; alt = 0; confirmed = true; refArea = polyArea(qd); }
       else if (full.fg > 0.3 && ++alt >= 3) { m = qd; vel = null; alt = 0; refArea = polyArea(qd); }
     }
-    // 1 bis) carte encore en train d'entrer par le haut : son bord inférieur donne la position directement
-    if (!m && tp && !confirmed && iou(alignTo(pred, tp.q), pred) > 0.3) { m = alignTo(pred, tp.q); fromTop = true; }
     // 2) sinon (doigts, bord de l'image, flou) : suivi des bords autour de la position prédite
     if (!m) {
       const tr = trackEdges(pred), pd = dets.find(c => c.partial && c.fg > 0.3 && iou(alignTo(pred, c.q), pred) > 0.2);
@@ -663,7 +613,6 @@ function track(dets, now) {
       m = tr && pq ? (support(pq) > support(tr.q) ? pq : tr.q) : (tr ? tr.q : pq);
     }
   } else if (full && full.fg > 0.3) { m = full.q; pending = null; confirmed = true; refArea = polyArea(full.q); }
-  else if (tp && prevTop && Math.abs(tp.x0 - prevTop.x0) < 0.04 && Math.abs(tp.x1 - prevTop.x1) < 0.04 && tp.yb >= prevTop.yb - 0.005) { m = tp.q; fromTop = true; pending = null; confirmed = false; refArea = polyArea(tp.q); }
   else {
     // carte qui entre dans le champ : vue 2 images de suite et en mouvement (le décor, lui, est immobile)
     const np = [];
@@ -677,10 +626,10 @@ function track(dets, now) {
     }
     pending = m ? null : np;
   }
-  dbgPath = m ? (fromTop ? 'top' : m === (full && full.q) ? 'full' : 'other') : 'none';
+  dbgPath = m ? (m === (full && full.q) ? 'full' : 'other') : 'none';
   // Affinage sous-pixel : chaque côté est réajusté par une droite sur le contour réel (réduit le tremblement)
-  if (m && !fromTop) { for (let it = 0; it < 2; it++) { const f = trackEdges(m, 3); if (f && iou(f.q, m) > 0.8) m = f.q; } }
-  if (m && !fromTop && whiteness(m) < 0.45) { if (++notWhite >= 2) { m = null; meas = null; vel = null; quad = null; euro = null; seenFrames = 0; confirmed = false; } else m = null; } else notWhite = 0;
+  if (m) { for (let it = 0; it < 2; it++) { const f = trackEdges(m, 3); if (f && iou(f.q, m) > 0.8) m = f.q; } }
+  if (m && whiteness(m) < 0.45) { if (++notWhite >= 2) { m = null; meas = null; vel = null; quad = null; euro = null; seenFrames = 0; confirmed = false; } else m = null; } else notWhite = 0;
   if (m) {
     if (meas && dt > 0) { // vitesse = translation moyenne (une vitesse par coin déformerait la carte)
       const nv = [0, 1].map(c => m.reduce((s2, p, k) => s2 + p[c] - meas[k][c], 0) / 4 / dt).map(v => Math.max(-0.002, Math.min(0.002, v)));
@@ -777,7 +726,7 @@ $('defcard').onclick = () => { try { localStorage.removeItem('cm-card'); } catch
 $('gear').onclick = () => { $('panel').hidden = false; };
 $('close').onclick = () => { $('panel').hidden = true; };
 $('reset').onclick = () => { resetTrick(); $('panel').hidden = true; };
-window.__cm = {EURO, S, state: () => ({quad, tStart, seenFrames}), dbg: () => [dbgTop, dbgDets, dbgPath, !!meas, confirmed, notWhite, JSON.stringify(pending && pending.map(e => e.n))], test: (img, t) => { fc++; const light = meas && confirmed && lastGood && fc % 3 !== 0; const det = detect(img, light); track(det, t); lastGood = !!meas && t - lastSeen < 1; return {raw: det[0] ? det[0].q : null, quad, meas, dets: det, st: det.map(c => [+(c.fg || 0).toFixed(2), +(c.hand || 0).toFixed(2), c.isStatic ? 1 : 0]).concat([dbgPath])}; }, reset: resetTrack};
+window.__cm = {EURO, S, state: () => ({quad, tStart, seenFrames}), dbg: () => [dbgDets, dbgPath, !!meas, confirmed, notWhite, JSON.stringify(pending && pending.map(e => e.n))], test: (img, t) => { fc++; const light = meas && confirmed && lastGood && fc % 3 !== 0; const det = detect(img, light); track(det, t); lastGood = !!meas && t - lastSeen < 1; return {raw: det[0] ? det[0].q : null, quad, meas, dets: det, st: det.map(c => [+(c.fg || 0).toFixed(2), +(c.hand || 0).toFixed(2), c.isStatic ? 1 : 0]).concat([dbgPath])}; }, reset: resetTrack};
 }
 </script>
 </body>
